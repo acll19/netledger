@@ -29,6 +29,12 @@ type NetLedgerConnStatsKey struct {
 	CgroupId      uint64
 }
 
+type NetLedgerConnStatsValue struct {
+	_          structs.HostLayout
+	Generation uint64
+	Bytes      uint64
+}
+
 // LoadNetLedger returns the embedded CollectionSpec for NetLedger.
 func LoadNetLedger() (*ebpf.CollectionSpec, error) {
 	reader := bytes.NewReader(_NetLedgerBytes)

@@ -27,6 +27,7 @@ NetLedger consists of two main components:
 
 - Only IPv4 traffic is currently supported.
 - Only TCP and UDP traffic is currently supported.
+- The pinned flow-statistics map keeps cumulative counters and uses LRU eviction. Userspace polls without deleting entries, and the classifier derives deltas so retries do not double count. If the map fills, counters not yet observed by userspace can still be evicted.
 
 ## Deploy
 

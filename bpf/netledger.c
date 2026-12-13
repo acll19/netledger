@@ -35,12 +35,18 @@ struct conn_stats_key
     __u64 cgroup_id;
 };
 
+struct conn_stats_value
+{
+    __u64 generation;
+    __u64 bytes;
+};
+
 struct
 {
-    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 262144);
     __type(key, struct conn_stats_key);
-    __type(value, __u64);
+    __type(value, struct conn_stats_value);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } conn_stats SEC(".maps");
 
@@ -109,12 +115,14 @@ account_packet(struct __sk_buff *skb, __u8 direction)
         .cgroup_id = bpf_get_current_cgroup_id(),
     };
 
-    __u64 initial_bytes = 0;
-    bpf_map_update_elem(&conn_stats, &key, &initial_bytes, BPF_NOEXIST);
+    struct conn_stats_value initial_stats = {
+        .generation = bpf_ktime_get_ns(),
+    };
+    bpf_map_update_elem(&conn_stats, &key, &initial_stats, BPF_NOEXIST);
 
-    __u64 *bytes = bpf_map_lookup_elem(&conn_stats, &key);
-    if (bytes)
-        __sync_fetch_and_add(bytes, skb->len);
+    struct conn_stats_value *stats = bpf_map_lookup_elem(&conn_stats, &key);
+    if (stats)
+        __sync_fetch_and_add(&stats->bytes, skb->len);
 
     return 1;
 }

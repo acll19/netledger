@@ -38,6 +38,8 @@ type Agent struct {
 	Interval          time.Duration
 	cgroupToPodCache  map[uint64]*kubernetes.PodMeta
 	podToCgroupsCache map[string][]uint64 // map of pod UID to slice of cgroup IDs for handling pod deletions
+	podIPToPodCache   map[string]map[string]*kubernetes.PodMeta
+	podToPodIPsCache  map[string]map[string]struct{}
 	podEventsCh       chan podEvent
 	httpClient        *http.Client
 	mLock             *sync.RWMutex
@@ -64,6 +66,8 @@ func NewAgent(c Config, startupTime int64) *Agent {
 		Interval:          c.StatsPollInterval,
 		cgroupToPodCache:  make(map[uint64]*kubernetes.PodMeta),
 		podToCgroupsCache: make(map[string][]uint64),
+		podIPToPodCache:   make(map[string]map[string]*kubernetes.PodMeta),
+		podToPodIPsCache:  make(map[string]map[string]struct{}),
 		podEventsCh:       make(chan podEvent, c.MaxPodEventsAtOnce),
 		httpClient:        httpClient,
 		mLock:             &sync.RWMutex{},
@@ -168,7 +172,7 @@ func (a *Agent) Start() error {
 
 	const batch = 4096
 	sKeys := make([]bpf.NetLedgerConnStatsKey, batch)
-	stats := make([]uint64, batch)
+	stats := make([]bpf.NetLedgerConnStatsValue, batch)
 
 	for {
 		select {
@@ -185,7 +189,7 @@ func (a *Agent) Start() error {
 
 			maxIterations := a.objs.ConnStats.MaxEntries() / batch
 			for i := 0; i < int(maxIterations); i++ {
-				n, err := a.objs.ConnStats.BatchLookupAndDelete(cursor, sKeys, stats, opts)
+				n, err := a.objs.ConnStats.BatchLookup(cursor, sKeys, stats, opts)
 				if n <= 0 {
 					slog.Debug("no data, skipping")
 					break
@@ -198,7 +202,7 @@ func (a *Agent) Start() error {
 				entries := make([]payload.FlowEntry, 0, n)
 				for sIdx := range batchStats {
 					key := sKeys[sIdx]
-					if key.CgroupId == 0 || batchStats[sIdx] == 0 {
+					if batchStats[sIdx].Bytes == 0 {
 						continue
 					}
 
@@ -208,11 +212,12 @@ func (a *Agent) Start() error {
 					var pod *kubernetes.PodMeta
 
 					a.mLock.RLock()
-					pod = a.cgroupToPodCache[key.CgroupId]
+					pod = a.podForFlow(key)
 					a.mLock.RUnlock()
 					if pod == nil {
 						slog.Debug(
-							fmt.Sprintf("cgroup ID %d not found in cache", key.CgroupId),
+							"pod not found for flow",
+							"cgroupID", key.CgroupId,
 							"src:port", fmt.Sprintf("%s:%d", network.Uint32ToIP(key.Tuple.SrcIp).To4().String(), key.Tuple.SrcPort),
 							"dst:port", fmt.Sprintf("%s:%d", network.Uint32ToIP(key.Tuple.DstIp).To4().String(), key.Tuple.DstPort),
 						)
@@ -235,9 +240,9 @@ func (a *Agent) Start() error {
 
 					var txBytes, rxBytes uint64
 					if direction == network.Egress {
-						txBytes = batchStats[sIdx]
+						txBytes = batchStats[sIdx].Bytes
 					} else {
-						rxBytes = batchStats[sIdx]
+						rxBytes = batchStats[sIdx].Bytes
 					}
 
 					slog.Debug(fmt.Sprintf("[Direction %d] %s -> %s: %d tx bytes, %d rx bytes (srcPod: %s/%s, dstPod: %s/%s)",
@@ -253,33 +258,33 @@ func (a *Agent) Start() error {
 					))
 
 					entry := payload.FlowEntry{
-						Direction:       direction,
-						SrcIP:           srcIp.To4().String(),
-						SrcPort:         sport,
-						DstIP:           dstIp.To4().String(),
-						DstPort:         dport,
-						TxBytes:         txBytes,
-						RxBytes:         rxBytes,
-						SrcPodName:      srcPod,
-						SrcPodNamespace: srcNs,
-						DstPodName:      dstPod,
-						DstPodNamespace: dstNs,
+						Direction:         direction,
+						SrcIP:             srcIp.To4().String(),
+						SrcPort:           sport,
+						DstIP:             dstIp.To4().String(),
+						DstPort:           dport,
+						CgroupID:          key.CgroupId,
+						Protocol:          key.Tuple.Proto,
+						CounterGeneration: batchStats[sIdx].Generation,
+						TxBytes:           txBytes,
+						RxBytes:           rxBytes,
+						SrcPodName:        srcPod,
+						SrcPodNamespace:   srcNs,
+						DstPodName:        dstPod,
+						DstPodNamespace:   dstNs,
 					}
 					entries = append(entries, entry)
 				}
 
 				if len(entries) > 0 {
-					go func() {
-						slog.Debug(fmt.Sprintf("Sending %d entries to classifier", len(entries)))
-						serverCtx := context.WithoutCancel(context.Background())
-						err := a.sendDataToServer(serverCtx, entries, a.StartupTime)
-						if err != nil {
-							slog.Error(err.Error())
-						}
-					}()
+					slog.Debug(fmt.Sprintf("Sending %d entries to classifier", len(entries)))
+					serverCtx := context.WithoutCancel(context.Background())
+					if err := a.sendDataToServer(serverCtx, entries, a.StartupTime); err != nil {
+						slog.Error(err.Error())
+					}
 				}
 
-				// BatchLookupAndDelete can return both a positive count and ErrKeyNotExist when the final batch is partial
+				// BatchLookup can return both a positive count and ErrKeyNotExist when the final batch is partial.
 				if errors.Is(err, ebpf.ErrKeyNotExist) {
 					break
 				} // reached the end
@@ -320,6 +325,73 @@ func (a *Agent) sendDataToServer(ctx context.Context, flowEntries []payload.Flow
 	}
 
 	return nil
+}
+
+func (a *Agent) podForFlow(key bpf.NetLedgerConnStatsKey) *kubernetes.PodMeta {
+	var endpointIP uint32
+	switch key.ConnDirection {
+	case network.Egress:
+		endpointIP = key.Tuple.SrcIp
+	case network.Ingress:
+		endpointIP = key.Tuple.DstIp
+	default:
+		return nil
+	}
+
+	if endpointIP != 0 {
+		pods := a.podIPToPodCache[network.Uint32ToIP(endpointIP).To4().String()]
+		if len(pods) == 1 {
+			for _, pod := range pods {
+				return pod
+			}
+		}
+	}
+
+	return a.cgroupToPodCache[key.CgroupId]
+}
+
+func (a *Agent) cachePodIPs(pod *v1.Pod) {
+	uid := string(pod.UID)
+	a.removePodIPs(uid)
+
+	podMeta := &kubernetes.PodMeta{
+		Name:      pod.Name,
+		Namespace: pod.Namespace,
+		UID:       pod.UID,
+	}
+	ips := make(map[string]struct{})
+	rawIPs := []string{pod.Status.PodIP}
+	for _, podIP := range pod.Status.PodIPs {
+		rawIPs = append(rawIPs, podIP.IP)
+	}
+	for _, rawIP := range rawIPs {
+		ip := net.ParseIP(rawIP)
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		ips[ip.To4().String()] = struct{}{}
+	}
+
+	for ip := range ips {
+		pods := a.podIPToPodCache[ip]
+		if pods == nil {
+			pods = make(map[string]*kubernetes.PodMeta)
+			a.podIPToPodCache[ip] = pods
+		}
+		pods[uid] = podMeta
+	}
+	a.podToPodIPsCache[uid] = ips
+}
+
+func (a *Agent) removePodIPs(uid string) {
+	for ip := range a.podToPodIPsCache[uid] {
+		pods := a.podIPToPodCache[ip]
+		delete(pods, uid)
+		if len(pods) == 0 {
+			delete(a.podIPToPodCache, ip)
+		}
+	}
+	delete(a.podToPodIPsCache, uid)
 }
 
 func (a *Agent) onPodAdd(obj any) {
@@ -365,12 +437,14 @@ func (a *Agent) processPodEvents(ctx context.Context) {
 			switch evt.eventType {
 			case "add":
 				slog.Debug("Pod added", "namespace", evt.pod.Namespace, "pod", evt.pod.Name)
+				a.cachePodIPs(evt.pod)
 				err := cgroup.CacheCgroupIDToPod(evt.pod, a.cgroupToPodCache, a.podToCgroupsCache)
 				if err != nil {
 					slog.Error("Error caching cgroup ID to pod", "error", err.Error())
 				}
 			case "update":
 				slog.Debug("Pod updated", "namespace", evt.pod.Namespace, "pod", evt.pod.Name)
+				a.cachePodIPs(evt.pod)
 				err := cgroup.CacheCgroupIDToPod(evt.pod, a.cgroupToPodCache, a.podToCgroupsCache)
 				if err != nil {
 					slog.Error("Error caching cgroup ID to pod", "error", err.Error())
@@ -384,6 +458,7 @@ func (a *Agent) processPodEvents(ctx context.Context) {
 					}
 					delete(a.podToCgroupsCache, uid)
 				}
+				a.removePodIPs(uid)
 			default:
 				slog.Error("Unknown event type", "eventType", evt.eventType, "namespace", evt.pod.Namespace, "pod", evt.pod.Name)
 			}

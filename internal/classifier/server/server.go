@@ -28,6 +28,18 @@ type registeredAgent struct {
 	lastSeen time.Time
 }
 
+type flowCounterKey struct {
+	agent      string
+	cgroupID   uint64
+	srcIP      string
+	dstIP      string
+	srcPort    uint16
+	dstPort    uint16
+	protocol   uint8
+	direction  uint8
+	generation uint64
+}
+
 type Server struct {
 	clientset       *kubernetes.Clientset
 	podIpIndex      map[uint32]metrics.PodKey // maps Pod IPv4s to Pod name
@@ -42,6 +54,8 @@ type Server struct {
 	agentsHeartBeat map[string]*registeredAgent // map to track registered agents by node name
 	matcherHolder   *classifier.MatcherHolder
 	watcherStopCh   chan struct{}
+	counterMu       sync.Mutex
+	counterTotals   map[flowCounterKey]uint64
 }
 
 func NewServer(clientset *kubernetes.Clientset, snapshot classifier.ConfigSnapshot) (*Server, error) {
@@ -60,6 +74,7 @@ func NewServer(clientset *kubernetes.Clientset, snapshot classifier.ConfigSnapsh
 		agentsHeartBeat: map[string]*registeredAgent{},
 		matcherHolder:   classifier.NewMatcherHolder(snapshot),
 		watcherStopCh:   make(chan struct{}),
+		counterTotals:   map[flowCounterKey]uint64{},
 	}
 	return server, nil
 }
@@ -363,10 +378,17 @@ func (s *Server) handlePayload(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mutex.Unlock()
 
-	flowLogs := classifier.Classify(
-		data,
-		classifyOptions,
-	)
+	flowLogs := func() []classifier.FlowLog {
+		s.counterMu.Lock()
+		defer s.counterMu.Unlock()
+
+		deltas := cumulativeFlowDeltas(data.AgentNode, data.Entries, s.counterTotals)
+		return classifier.Classify(payload.Flow{
+			AgentNode:   data.AgentNode,
+			StartupTime: data.StartupTime,
+			Entries:     deltas,
+		}, classifyOptions)
+	}()
 
 	for _, fl := range flowLogs {
 		slog.Debug(

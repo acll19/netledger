@@ -27,15 +27,18 @@ type Flow struct {
 }
 
 type FlowEntry struct {
-	SrcIP           string `json:"srcIp"`
-	DstIP           string `json:"dstIp"`
-	SrcPort         uint16 `json:"srcPort"`
-	DstPort         uint16 `json:"dstPort"`
-	TxBytes         uint64 `json:"txBytes"`
-	RxBytes         uint64 `json:"rxBytes"`
-	Direction       uint8  `json:"direction"`
-	SrcPodName      string `json:"srcPodName"`
-	SrcPodNamespace string `json:"srcPodNamespace"`
-	DstPodName      string `json:"dstPodName"`
-	DstPodNamespace string `json:"dstPodNamespace"`
+	SrcIP             string `json:"srcIp"`
+	DstIP             string `json:"dstIp"`
+	SrcPort           uint16 `json:"srcPort"`
+	DstPort           uint16 `json:"dstPort"`
+	CgroupID          uint64 `json:"cgroupId"`
+	Protocol          uint8  `json:"protocol"`
+	CounterGeneration uint64 `json:"counterGeneration"`
+	TxBytes           uint64 `json:"txBytes"`
+	RxBytes           uint64 `json:"rxBytes"`
+	Direction         uint8  `json:"direction"`
+	SrcPodName        string `json:"srcPodName"`
+	SrcPodNamespace   string `json:"srcPodNamespace"`
+	DstPodName        string `json:"dstPodName"`
+	DstPodNamespace   string `json:"dstPodNamespace"`
 }
