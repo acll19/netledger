@@ -1,4 +1,4 @@
-// go:build ignore
+//go:build ignore
 
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -14,25 +14,10 @@ char __license[] SEC("license") = "Dual MIT/GPL";
 #define IPPROTO_UDP 17
 #endif
 
-#ifndef AF_INET
-#define AF_INET 2
-#endif
-
-#ifndef BPF_SOCK_OPS_TCP_ACK_CB
-#define BPF_SOCK_OPS_TCP_ACK_CB 14
-#endif
-
-#define TC_ACT_OK 0
 #define ETH_P_IP 0x0800
 
 #define EGRESS 0
 #define INGRESS 1
-
-#define IS_TCP_RST 1
-#define IS_TCP_FIN 2
-
-#define CONN_POD_INITIATED 1
-#define CONN_EXT_INITIATED 0
 
 struct conn_tuple
 {
@@ -43,95 +28,39 @@ struct conn_tuple
     __u8 proto;
 };
 
-struct conn_stats
+struct conn_stats_key
 {
-    __u64 cgroup_id;
-    __u64 tx_bytes;
-    __u64 rx_bytes;
-
-    __u32 src_ip4;
-    __u32 dst_ip4;
-    __u16 src_port;
-    __u16 dst_port;
-    __u8 proto;
-
-    /*
-      0 EGRESS, 1 INGRESS
-    */
+    struct conn_tuple tuple;
     __u8 conn_direction;
-    /*
-        Whether or not the pod initated this request
-        We duplicate here to avoid having to read this from meta in user space
-    */
-    __u8 pod_initiated;
-};
-
-struct conn_meta
-{
     __u64 cgroup_id;
-    /* is updated every time a packet of this connection is seen
-       useful for LRU logic where hot connections are less likely to be evicted.
-       also opens the doors to introduce TTL eviction if needed.
-     */
-    __u64 last_seen;
-    /* use to populate same field in stats for active connections */
-    __u8 pod_initiated;
-
-    /* whether or not the connection has been established
-    unestablished entries for too long may cause eviction */
-    __u8 established;
 };
 
 struct
 {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 262144); /* 256K entries ~ 16MB */
-    __type(key, __u64);          // socket cookie
-    __type(value, struct conn_stats);
+    __uint(max_entries, 262144);
+    __type(key, struct conn_stats_key);
+    __type(value, __u64);
     __uint(pinning, LIBBPF_PIN_BY_NAME);
 } conn_stats SEC(".maps");
 
-struct
-{
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, 262144); /* 256K entries ~ 16MB */
-    __type(key, __u64);          // socket cookie
-    __type(value, struct conn_meta);
-    __uint(pinning, LIBBPF_PIN_BY_NAME);
-} conn_meta SEC(".maps");
-
-/* ============================================================
- * Helpers
- * ============================================================ */
-
-/* Parse IPv4 + L4 headers and fill tuple.
-   Returns 0 on success, -1 on failure */
+/* Parse an IPv4 TCP/UDP packet and fill its 5-tuple. */
 static __always_inline int
-parse_ipv4_tuple(struct __sk_buff *skb,
-                 struct conn_tuple *pkt,
-                 __u8 *tcp_state)
+parse_ipv4_tuple(struct __sk_buff *skb, struct conn_tuple *pkt)
 {
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
     void *cursor = data;
 
-    /* Optional Ethernet header */
     struct ethhdr *eth = cursor;
-    if ((void *)eth + sizeof(*eth) <= data_end)
-    {
-        /* ETH_P_IP is big-endian on the wire */
-        if (eth->h_proto == bpf_htons(ETH_P_IP))
-        {
-            cursor += sizeof(*eth);
-        }
-    }
+    if ((void *)eth + sizeof(*eth) <= data_end &&
+        eth->h_proto == bpf_htons(ETH_P_IP))
+        cursor += sizeof(*eth);
 
-    /* IPv4 header */
     struct iphdr *iph = cursor;
-    if ((void *)iph + sizeof(*iph) > data_end)
-        return -1;
-
-    if (iph->version != 4)
+    if ((void *)iph + sizeof(*iph) > data_end ||
+        iph->version != 4 ||
+        iph->ihl < 5)
         return -1;
 
     pkt->src_ip = iph->saddr;
@@ -142,7 +71,6 @@ parse_ipv4_tuple(struct __sk_buff *skb,
     if (cursor > data_end)
         return -1;
 
-    /* TCP */
     if (iph->protocol == IPPROTO_TCP)
     {
         struct tcphdr *th = cursor;
@@ -151,14 +79,9 @@ parse_ipv4_tuple(struct __sk_buff *skb,
 
         pkt->src_port = bpf_ntohs(th->source);
         pkt->dst_port = bpf_ntohs(th->dest);
-        if (th->rst)
-            *tcp_state = IS_TCP_RST;
-        else if (th->fin)
-            *tcp_state = IS_TCP_FIN;
         return 0;
     }
 
-    /* UDP */
     if (iph->protocol == IPPROTO_UDP)
     {
         struct udphdr *uh = cursor;
@@ -167,233 +90,43 @@ parse_ipv4_tuple(struct __sk_buff *skb,
 
         pkt->src_port = bpf_ntohs(uh->source);
         pkt->dst_port = bpf_ntohs(uh->dest);
-        *tcp_state = 0;
         return 0;
     }
 
     return -1;
 }
 
-/* ==================================================================
- * sock_ops - learn established TCP connections plus cleanup on close
- * ================================================================== */
-SEC("sockops")
-int tcp_sockops(struct bpf_sock_ops *skops)
+static __always_inline int
+account_packet(struct __sk_buff *skb, __u8 direction)
 {
-    bpf_sock_ops_cb_flags_set(skops, BPF_SOCK_OPS_STATE_CB_FLAG);
-
-    /* Only care about TCP IPv4 for now */
-    if (skops->family != AF_INET)
+    struct conn_tuple tuple = {};
+    if (parse_ipv4_tuple(skb, &tuple) < 0)
         return 1;
 
-    __u64 cookie = bpf_get_socket_cookie(skops);
-    if (!cookie)
-        return 1;
+    struct conn_stats_key key = {
+        .tuple = tuple,
+        .conn_direction = direction,
+        .cgroup_id = bpf_get_current_cgroup_id(),
+    };
 
-    switch (skops->op)
-    {
-    case BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB:
-    {
-        struct conn_meta *meta = bpf_map_lookup_elem(&conn_meta, &cookie);
-        if (meta)
-        {
-            meta->established = 1;
-        }
-        break;
-    }
-    case BPF_SOCK_OPS_STATE_CB:
-    {
-        if (skops->args[1] == BPF_TCP_CLOSE)
-        {
-            bpf_map_delete_elem(&conn_meta, &cookie);
-        }
-        break;
-    }
+    __u64 initial_bytes = 0;
+    bpf_map_update_elem(&conn_stats, &key, &initial_bytes, BPF_NOEXIST);
 
-    default:
-        break;
-    }
+    __u64 *bytes = bpf_map_lookup_elem(&conn_stats, &key);
+    if (bytes)
+        __sync_fetch_and_add(bytes, skb->len);
 
     return 1;
 }
 
-/* ============================================================
-connect4 tells us if the process initiated the connection
-============================================================ */
-SEC("cgroup/connect4")
-int cg_connect4(struct bpf_sock_addr *ctx)
-{
-    if (ctx->protocol != IPPROTO_TCP)
-        return 1;
-
-    __u64 cookie = bpf_get_socket_cookie(ctx);
-    struct conn_meta *meta = bpf_map_lookup_elem(&conn_meta, &cookie);
-
-    if (!meta)
-    {
-        __u64 cgroup_id = bpf_get_current_cgroup_id();
-        struct conn_meta new_meta = {};
-        new_meta.cgroup_id = cgroup_id;
-        new_meta.pod_initiated = CONN_POD_INITIATED;
-        new_meta.last_seen = bpf_ktime_get_ns();
-        bpf_map_update_elem(&conn_meta, &cookie, &new_meta, BPF_ANY);
-    }
-    return 1;
-}
-
-/* ============================================================
- * ingress skb — RX accounting + external TCP detection
- * ============================================================ */
 SEC("cgroup_skb/ingress")
 int cg_ingress(struct __sk_buff *skb)
 {
-    __u64 cookie = bpf_get_socket_cookie(skb);
-    if (!cookie)
-        return 1;
-
-    struct conn_tuple pkt = {};
-    __u8 tcp_state = 0;
-
-    if (parse_ipv4_tuple(skb, &pkt, &tcp_state) < 0)
-        return 1;
-
-    if (pkt.proto != IPPROTO_TCP && pkt.proto != IPPROTO_UDP)
-        return 1; // Non-TCP/UDP, skip
-
-    struct conn_stats *stats = bpf_map_lookup_elem(&conn_stats, &cookie);
-
-    if (pkt.proto == IPPROTO_TCP)
-    {
-        if (!stats)
-        {
-            struct conn_meta *meta = bpf_map_lookup_elem(&conn_meta, &cookie);
-            if (!meta)
-            {
-                return 1;
-            }
-
-            meta->last_seen = bpf_ktime_get_ns();
-            bpf_map_update_elem(&conn_meta, &cookie, meta, BPF_EXIST);
-
-            struct conn_stats new_stats = {};
-            new_stats.cgroup_id = meta->cgroup_id;
-            new_stats.src_ip4 = pkt.src_ip;
-            new_stats.dst_ip4 = pkt.dst_ip;
-            new_stats.src_port = pkt.src_port;
-            new_stats.dst_port = pkt.dst_port;
-            new_stats.proto = pkt.proto;
-            new_stats.conn_direction = INGRESS;
-            new_stats.pod_initiated = meta->pod_initiated;
-            new_stats.rx_bytes = skb->len;
-            bpf_map_update_elem(&conn_stats, &cookie, &new_stats, BPF_ANY);
-        }
-        else if (stats)
-            __sync_fetch_and_add(&stats->rx_bytes, skb->len);
-        return 1;
-    }
-
-    if (pkt.proto == IPPROTO_UDP)
-    {
-        // currently not possible to know if pod initiated.
-        // maybe based on first packet seen?
-        if (!stats)
-        {
-            __u64 cgroup_id = bpf_get_current_cgroup_id();
-            struct conn_stats new_stats = {};
-            new_stats.cgroup_id = cgroup_id;
-            new_stats.src_ip4 = pkt.src_ip;
-            new_stats.dst_ip4 = pkt.dst_ip;
-            new_stats.src_port = pkt.src_port;
-            new_stats.dst_port = pkt.dst_port;
-            new_stats.proto = pkt.proto;
-            new_stats.conn_direction = INGRESS;
-            new_stats.pod_initiated = CONN_EXT_INITIATED;
-            new_stats.rx_bytes = skb->len;
-            bpf_map_update_elem(&conn_stats, &cookie, &new_stats, BPF_ANY);
-        }
-        else if (stats)
-            __sync_fetch_and_add(&stats->rx_bytes, skb->len);
-        return 1;
-    }
-
-    return 1;
+    return account_packet(skb, INGRESS);
 }
 
-/* ============================================================
- * egress skb — TX accounting + tuple completion
- * ============================================================ */
 SEC("cgroup_skb/egress")
 int cg_egress(struct __sk_buff *skb)
 {
-    __u64 cookie = bpf_get_socket_cookie(skb);
-    if (!cookie)
-        return 1;
-
-    struct conn_tuple pkt = {};
-    __u8 tcp_state = 0;
-
-    if (parse_ipv4_tuple(skb, &pkt, &tcp_state) < 0)
-        return 1;
-
-    if (pkt.proto != IPPROTO_TCP && pkt.proto != IPPROTO_UDP)
-        return 1; // Non-TCP/UDP, skip
-
-    struct conn_stats *stats = bpf_map_lookup_elem(&conn_stats, &cookie);
-
-    if (pkt.proto == IPPROTO_TCP)
-    {
-        if (!stats)
-        {
-            struct conn_meta *meta = bpf_map_lookup_elem(&conn_meta, &cookie);
-            if (!meta)
-            {
-                return 1;
-            }
-
-            meta->last_seen = bpf_ktime_get_ns();
-            bpf_map_update_elem(&conn_meta, &cookie, meta, BPF_EXIST);
-
-            struct conn_stats new_stats = {};
-            new_stats.cgroup_id = meta->cgroup_id;
-            new_stats.src_ip4 = pkt.src_ip;
-            new_stats.dst_ip4 = pkt.dst_ip;
-            new_stats.src_port = pkt.src_port;
-            new_stats.dst_port = pkt.dst_port;
-            new_stats.proto = pkt.proto;
-            new_stats.conn_direction = EGRESS;
-            new_stats.pod_initiated = meta->pod_initiated;
-            new_stats.tx_bytes = skb->len;
-            bpf_map_update_elem(&conn_stats, &cookie, &new_stats, BPF_ANY);
-        }
-        else if (stats)
-            __sync_fetch_and_add(&stats->tx_bytes, skb->len);
-
-        return 1;
-    }
-
-    if (pkt.proto == IPPROTO_UDP)
-    {
-        // We do not care about connection state, so we just count bytes in stats
-        if (!stats)
-        {
-            __u64 cgroup_id = bpf_get_current_cgroup_id();
-            struct conn_stats new_stats = {};
-            new_stats.cgroup_id = cgroup_id;
-            new_stats.src_ip4 = pkt.src_ip;
-            new_stats.dst_ip4 = pkt.dst_ip;
-            new_stats.src_port = pkt.src_port;
-            new_stats.dst_port = pkt.dst_port;
-            new_stats.proto = pkt.proto;
-            new_stats.conn_direction = EGRESS;
-            new_stats.pod_initiated = CONN_POD_INITIATED; /* limitation: what if this is a response packet actually? */
-            new_stats.tx_bytes = skb->len;
-            bpf_map_update_elem(&conn_stats, &cookie, &new_stats, BPF_ANY);
-            stats = bpf_map_lookup_elem(&conn_stats, &cookie);
-        }
-        else if (stats)
-            __sync_fetch_and_add(&stats->tx_bytes, skb->len);
-        return 1;
-    }
-
-    return 1;
+    return account_packet(skb, EGRESS);
 }

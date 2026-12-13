@@ -13,28 +13,20 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-type NetLedgerConnMeta struct {
-	_            structs.HostLayout
-	CgroupId     uint64
-	LastSeen     uint64
-	PodInitiated uint8
-	Established  uint8
-	_            [6]byte
-}
-
-type NetLedgerConnStats struct {
-	_             structs.HostLayout
-	CgroupId      uint64
-	TxBytes       uint64
-	RxBytes       uint64
-	SrcIp4        uint32
-	DstIp4        uint32
-	SrcPort       uint16
-	DstPort       uint16
-	Proto         uint8
+type NetLedgerConnStatsKey struct {
+	_     structs.HostLayout
+	Tuple struct {
+		_       structs.HostLayout
+		SrcIp   uint32
+		DstIp   uint32
+		SrcPort uint16
+		DstPort uint16
+		Proto   uint8
+		_       [3]byte
+	}
 	ConnDirection uint8
-	PodInitiated  uint8
-	_             [1]byte
+	_             [7]byte
+	CgroupId      uint64
 }
 
 // LoadNetLedger returns the embedded CollectionSpec for NetLedger.
@@ -79,17 +71,14 @@ type NetLedgerSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type NetLedgerProgramSpecs struct {
-	CgConnect4 *ebpf.ProgramSpec `ebpf:"cg_connect4"`
-	CgEgress   *ebpf.ProgramSpec `ebpf:"cg_egress"`
-	CgIngress  *ebpf.ProgramSpec `ebpf:"cg_ingress"`
-	TcpSockops *ebpf.ProgramSpec `ebpf:"tcp_sockops"`
+	CgEgress  *ebpf.ProgramSpec `ebpf:"cg_egress"`
+	CgIngress *ebpf.ProgramSpec `ebpf:"cg_ingress"`
 }
 
 // NetLedgerMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type NetLedgerMapSpecs struct {
-	ConnMeta  *ebpf.MapSpec `ebpf:"conn_meta"`
 	ConnStats *ebpf.MapSpec `ebpf:"conn_stats"`
 }
 
@@ -119,13 +108,11 @@ func (o *NetLedgerObjects) Close() error {
 //
 // It can be passed to LoadNetLedgerObjects or ebpf.CollectionSpec.LoadAndAssign.
 type NetLedgerMaps struct {
-	ConnMeta  *ebpf.Map `ebpf:"conn_meta"`
 	ConnStats *ebpf.Map `ebpf:"conn_stats"`
 }
 
 func (m *NetLedgerMaps) Close() error {
 	return _NetLedgerClose(
-		m.ConnMeta,
 		m.ConnStats,
 	)
 }
@@ -140,18 +127,14 @@ type NetLedgerVariables struct {
 //
 // It can be passed to LoadNetLedgerObjects or ebpf.CollectionSpec.LoadAndAssign.
 type NetLedgerPrograms struct {
-	CgConnect4 *ebpf.Program `ebpf:"cg_connect4"`
-	CgEgress   *ebpf.Program `ebpf:"cg_egress"`
-	CgIngress  *ebpf.Program `ebpf:"cg_ingress"`
-	TcpSockops *ebpf.Program `ebpf:"tcp_sockops"`
+	CgEgress  *ebpf.Program `ebpf:"cg_egress"`
+	CgIngress *ebpf.Program `ebpf:"cg_ingress"`
 }
 
 func (p *NetLedgerPrograms) Close() error {
 	return _NetLedgerClose(
-		p.CgConnect4,
 		p.CgEgress,
 		p.CgIngress,
-		p.TcpSockops,
 	)
 }
 

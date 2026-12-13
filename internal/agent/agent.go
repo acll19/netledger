@@ -32,18 +32,15 @@ type podEvent struct {
 }
 
 type Agent struct {
-	Node                          string
-	Server                        string
-	StartupTime                   int64
-	Interval                      time.Duration
-	cgroupToPodCache              map[uint64]*kubernetes.PodMeta
-	podToCgroupsCache             map[string][]uint64 // map of pod UID to slice of cgroup IDs for handling pod deletions
-	podEventsCh                   chan podEvent
-	staleConnCleanUpIntervalInSec int
-	connUnestablishedTtlInMin     int
-	httpClient                    *http.Client
-	mLock                         *sync.RWMutex
-	connMetaCurrentSize           uint32
+	Node              string
+	Server            string
+	StartupTime       int64
+	Interval          time.Duration
+	cgroupToPodCache  map[uint64]*kubernetes.PodMeta
+	podToCgroupsCache map[string][]uint64 // map of pod UID to slice of cgroup IDs for handling pod deletions
+	podEventsCh       chan podEvent
+	httpClient        *http.Client
+	mLock             *sync.RWMutex
 
 	objs *bpf.NetLedgerObjects
 }
@@ -61,17 +58,15 @@ func NewAgent(c Config, startupTime int64) *Agent {
 	}
 
 	return &Agent{
-		Node:                          c.Node,
-		Server:                        c.ClassifierEndpoint,
-		StartupTime:                   startupTime,
-		Interval:                      c.StatsPollInterval,
-		cgroupToPodCache:              make(map[uint64]*kubernetes.PodMeta),
-		podToCgroupsCache:             make(map[string][]uint64),
-		podEventsCh:                   make(chan podEvent, c.MaxPodEventsAtOnce),
-		staleConnCleanUpIntervalInSec: c.StaleConnCleanupIntervalInSec,
-		connUnestablishedTtlInMin:     c.ConnUnEstablishedTtlInMin,
-		httpClient:                    httpClient,
-		mLock:                         &sync.RWMutex{},
+		Node:              c.Node,
+		Server:            c.ClassifierEndpoint,
+		StartupTime:       startupTime,
+		Interval:          c.StatsPollInterval,
+		cgroupToPodCache:  make(map[uint64]*kubernetes.PodMeta),
+		podToCgroupsCache: make(map[string][]uint64),
+		podEventsCh:       make(chan podEvent, c.MaxPodEventsAtOnce),
+		httpClient:        httpClient,
+		mLock:             &sync.RWMutex{},
 	}
 }
 
@@ -89,10 +84,9 @@ func (a *Agent) LoadEBPF() (*bpf.NetLedgerObjects, []link.Link, error) {
 	if err := os.MkdirAll("/sys/fs/bpf/netledger", 0755); err != nil {
 		return nil, nil, fmt.Errorf("error creating directory for pinning eBPF maps: %w", err)
 	}
-
-	// TODO: map max entries should come from config
-	// to do that, the agent must check if map entries has changed and if so it must delete the pinned
-	// map before loading. Otherwise the program will fail to load. This will caused dropped tracked connections
+	if err := preparePinnedMaps(spec); err != nil {
+		return nil, nil, err
+	}
 
 	var objs bpf.NetLedgerObjects
 	opts := &ebpf.CollectionOptions{
@@ -119,21 +113,42 @@ func (a *Agent) LoadEBPF() (*bpf.NetLedgerObjects, []link.Link, error) {
 	}
 	activeLinks = append(activeLinks, cgroupIngressLink)
 
-	cgroupSockopsLink, err := bpf.AttachRootCgroup(objs.TcpSockops, ebpf.AttachCGroupSockOps)
-	if err != nil {
-		return nil, nil, fmt.Errorf("attach cgroup skb: %w", err)
-	}
-	activeLinks = append(activeLinks, cgroupSockopsLink)
-
-	cgroupConnect4Link, err := bpf.AttachRootCgroup(objs.CgConnect4, ebpf.AttachCGroupInet4Connect)
-	if err != nil {
-		return nil, nil, fmt.Errorf("attach cgroup skb: %w", err)
-	}
-	activeLinks = append(activeLinks, cgroupConnect4Link)
-
 	slog.Info("Number of active links", "count", len(activeLinks))
 
 	return &objs, activeLinks, nil
+}
+
+func preparePinnedMaps(spec *ebpf.CollectionSpec) error {
+	const pinDir = "/sys/fs/bpf/netledger"
+
+	if err := os.Remove(pinDir + "/conn_meta"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove obsolete conn_meta map pin: %w", err)
+	}
+
+	const connStatsPin = pinDir + "/conn_stats"
+	pinnedMap, err := ebpf.LoadPinnedMap(connStatsPin, nil)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load pinned conn_stats map: %w", err)
+	}
+
+	if err := spec.Maps["conn_stats"].Compatible(pinnedMap); err != nil {
+		if closeErr := pinnedMap.Close(); closeErr != nil {
+			return fmt.Errorf("close incompatible pinned conn_stats map: %w", closeErr)
+		}
+		if removeErr := os.Remove(connStatsPin); removeErr != nil {
+			return fmt.Errorf("remove incompatible pinned conn_stats map: %w", removeErr)
+		}
+		slog.Info("Removed incompatible pinned conn_stats map")
+		return nil
+	}
+
+	if err := pinnedMap.Close(); err != nil {
+		return fmt.Errorf("close pinned conn_stats map: %w", err)
+	}
+	return nil
 }
 
 func (a *Agent) Start() error {
@@ -143,7 +158,6 @@ func (a *Agent) Start() error {
 	watcherStopCh := make(chan struct{})
 	go kubernetes.WatchPods(watcherStopCh, a.Node, a.onPodAdd, a.onPodDelete, a.onPodUpdate)
 	go a.processPodEvents(ctx)
-	go a.cleanUpStaleConnections(ctx)
 
 	// Channel to listen to interrupt signals
 	stop := make(chan os.Signal, 1)
@@ -153,8 +167,8 @@ func (a *Agent) Start() error {
 	defer ticker.Stop()
 
 	const batch = 4096
-	sKeys := make([]uint64, batch)
-	stats := make([]bpf.NetLedgerConnStats, batch)
+	sKeys := make([]bpf.NetLedgerConnStatsKey, batch)
+	stats := make([]uint64, batch)
 
 	for {
 		select {
@@ -183,12 +197,8 @@ func (a *Agent) Start() error {
 
 				entries := make([]payload.FlowEntry, 0, n)
 				for sIdx := range batchStats {
-					// Filter out entries that are not associated with any cgroup (i.e., not associated with any process)
-					if batchStats[sIdx].CgroupId == 0 {
-						continue
-					}
-
-					if batchStats[sIdx].TxBytes == 0 && batchStats[sIdx].RxBytes == 0 {
+					key := sKeys[sIdx]
+					if key.CgroupId == 0 || batchStats[sIdx] == 0 {
 						continue
 					}
 
@@ -198,41 +208,44 @@ func (a *Agent) Start() error {
 					var pod *kubernetes.PodMeta
 
 					a.mLock.RLock()
-					pod = a.cgroupToPodCache[batchStats[sIdx].CgroupId]
+					pod = a.cgroupToPodCache[key.CgroupId]
 					a.mLock.RUnlock()
 					if pod == nil {
-						// If the cgroup ID is not in the cache, it means we haven't seen a pod with that cgroup ID yet (or the pod has been deleted)
 						slog.Debug(
-							fmt.Sprintf("cgroup ID %d not found in cache", batchStats[sIdx].CgroupId),
-							"src:port", fmt.Sprintf("%s:%d", network.Uint32ToIP(batchStats[sIdx].DstIp4).To4().String(), batchStats[sIdx].DstPort),
-							"dst:port", fmt.Sprintf("%s:%d", network.Uint32ToIP(batchStats[sIdx].SrcIp4).To4().String(), batchStats[sIdx].SrcPort),
+							fmt.Sprintf("cgroup ID %d not found in cache", key.CgroupId),
+							"src:port", fmt.Sprintf("%s:%d", network.Uint32ToIP(key.Tuple.SrcIp).To4().String(), key.Tuple.SrcPort),
+							"dst:port", fmt.Sprintf("%s:%d", network.Uint32ToIP(key.Tuple.DstIp).To4().String(), key.Tuple.DstPort),
 						)
 						continue
 					}
 
-					if batchStats[sIdx].ConnDirection == network.Egress {
+					srcIp = network.Uint32ToIP(key.Tuple.SrcIp)
+					dstIp = network.Uint32ToIP(key.Tuple.DstIp)
+					sport = key.Tuple.SrcPort
+					dport = key.Tuple.DstPort
+
+					direction := key.ConnDirection
+					if direction == network.Egress {
 						srcPod = pod.Name
 						srcNs = pod.Namespace
-						srcIp = network.Uint32ToIP(batchStats[sIdx].SrcIp4)
-						sport = batchStats[sIdx].SrcPort
-						dstIp = network.Uint32ToIP(batchStats[sIdx].DstIp4)
-						dport = batchStats[sIdx].DstPort
 					} else {
 						dstPod = pod.Name
 						dstNs = pod.Namespace
-						srcIp = network.Uint32ToIP(batchStats[sIdx].DstIp4)
-						sport = batchStats[sIdx].SrcPort
-						dstIp = network.Uint32ToIP(batchStats[sIdx].SrcIp4)
-						dport = batchStats[sIdx].DstPort
 					}
 
-					slog.Debug(fmt.Sprintf("[Direction %d|Pod Initiated %d] %s -> %s: %d tx bytes, %d rx bytes (srcPod: %s/%s, dstPod: %s/%s)",
-						batchStats[sIdx].PodInitiated,
-						batchStats[sIdx].ConnDirection,
+					var txBytes, rxBytes uint64
+					if direction == network.Egress {
+						txBytes = batchStats[sIdx]
+					} else {
+						rxBytes = batchStats[sIdx]
+					}
+
+					slog.Debug(fmt.Sprintf("[Direction %d] %s -> %s: %d tx bytes, %d rx bytes (srcPod: %s/%s, dstPod: %s/%s)",
+						direction,
 						fmt.Sprintf("%s:%d", srcIp.To4().String(), sport),
 						fmt.Sprintf("%s:%d", dstIp.To4().String(), dport),
-						batchStats[sIdx].TxBytes,
-						batchStats[sIdx].RxBytes,
+						txBytes,
+						rxBytes,
 						srcNs,
 						srcPod,
 						dstNs,
@@ -240,14 +253,13 @@ func (a *Agent) Start() error {
 					))
 
 					entry := payload.FlowEntry{
-						PodInitiated:    batchStats[sIdx].PodInitiated,
-						Direction:       batchStats[sIdx].ConnDirection,
+						Direction:       direction,
 						SrcIP:           srcIp.To4().String(),
 						SrcPort:         sport,
 						DstIP:           dstIp.To4().String(),
 						DstPort:         dport,
-						TxBytes:         batchStats[sIdx].TxBytes,
-						RxBytes:         batchStats[sIdx].RxBytes,
+						TxBytes:         txBytes,
+						RxBytes:         rxBytes,
 						SrcPodName:      srcPod,
 						SrcPodNamespace: srcNs,
 						DstPodName:      dstPod,
@@ -281,16 +293,10 @@ func (a *Agent) Start() error {
 }
 
 func (a *Agent) sendDataToServer(ctx context.Context, flowEntries []payload.FlowEntry, startupTime int64) error {
-	a.mLock.RLock()
-	connMetaCurrentSize := a.connMetaCurrentSize
-	a.mLock.RUnlock()
-
 	content := payload.Encode(payload.Flow{
-		AgentNode:         a.Node,
-		StartupTime:       startupTime,
-		Entries:           flowEntries,
-		EbpfMapMaxEntries: a.objs.ConnMeta.MaxEntries(),
-		EbpfMapSize:       connMetaCurrentSize,
+		AgentNode:   a.Node,
+		StartupTime: startupTime,
+		Entries:     flowEntries,
 	})
 	req, err := http.NewRequest("POST", a.Server, bytes.NewReader(content))
 	if err != nil {
@@ -346,93 +352,6 @@ func (a *Agent) onPodUpdate(oldObj, newObj any) {
 	}
 
 	a.podEventsCh <- podEvent{eventType: et, pod: newPod}
-}
-
-func (a *Agent) cleanUpStaleConnections(ctx context.Context) {
-	i := time.Duration(a.staleConnCleanUpIntervalInSec) * time.Second
-	ticker := time.NewTicker(i)
-	defer ticker.Stop()
-	const batch = 4096
-	mKeys := make([]uint64, batch)
-	mValues := make([]bpf.NetLedgerConnMeta, batch)
-
-	for {
-		select {
-		case <-ctx.Done():
-			slog.Info("Stopping stale connection cleanup")
-			return
-		case <-ticker.C:
-			mKeys = mKeys[:batch]
-			mValues = mValues[:batch]
-			opts := &ebpf.BatchOptions{}
-			cursor := new(ebpf.MapBatchCursor)
-
-			maxIterations := a.objs.ConnMeta.MaxEntries() / batch
-			var currentSize uint32
-			scanFinished := false
-			iterationLimit := int(maxIterations)
-			for batchIndex := range iterationLimit {
-				n, err := a.objs.ConnMeta.BatchLookup(cursor, mKeys, mValues, opts)
-
-				if n > 0 {
-					currentSize += uint32(n)
-					mKeys = mKeys[:n]
-					mValues = mValues[:n]
-
-					staledConns := make([]uint64, 0, n)
-					a.mLock.RLock()
-					for i := range len(mKeys) {
-						// 1. we delete the entry if its cgroup does not exists anymore
-						// 2. else, we delete the entry if it has been unestablished for TTL
-						cgroup := mValues[i].CgroupId
-						_, exist := a.cgroupToPodCache[cgroup]
-						if !exist {
-							staledConns = append(staledConns, mKeys[i])
-						} else if mValues[i].Established == 0 {
-							now := time.Now().UnixNano()
-							elapsed := now - int64(mValues[i].LastSeen)
-							duration := time.Duration(elapsed)
-							if int(duration.Minutes()) >= a.connUnestablishedTtlInMin {
-								staledConns = append(staledConns, mKeys[i])
-							}
-						}
-					}
-					a.mLock.RUnlock()
-
-					if len(staledConns) > 0 {
-						slog.Info("Cleaning up connections from conn_meta", "count", len(staledConns))
-						deleted, err := a.objs.ConnMeta.BatchDelete(staledConns, nil)
-						currentSize -= uint32(deleted)
-						if err != nil {
-							slog.Error("failed to delete from conn_meta", "message", err.Error())
-						}
-					}
-				}
-
-				if errors.Is(err, ebpf.ErrKeyNotExist) {
-					scanFinished = true
-					break
-				} // reached the end
-				if err != nil {
-					slog.Error("failed to read from conn_meta", "message", err.Error())
-					break
-				}
-				if n == 0 {
-					slog.Debug("no data in conn_meta, skipping")
-					break
-				}
-				if batchIndex == iterationLimit-1 {
-					scanFinished = true
-				}
-			}
-
-			if scanFinished {
-				a.mLock.Lock()
-				a.connMetaCurrentSize = currentSize
-				a.mLock.Unlock()
-			}
-		}
-	}
 }
 
 func (a *Agent) processPodEvents(ctx context.Context) {

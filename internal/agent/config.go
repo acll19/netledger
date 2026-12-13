@@ -14,13 +14,11 @@ type HttpClient struct {
 }
 
 type Config struct {
-	ClassifierEndpoint            string        `yaml:"classifierEndpoint"`
-	Node                          string        `yaml:"node"`
-	StatsPollInterval             time.Duration `yaml:"statsPollInternval"`
-	HttpClient                    HttpClient    `yaml:"httpClient"`
-	MaxPodEventsAtOnce            int           `yaml:"maxPodEventsAtOnce"`
-	StaleConnCleanupIntervalInSec int           `yaml:"staleConnectionsCleanupIntervalInSec"`
-	ConnUnEstablishedTtlInMin     int           `yaml:"connUnestablishedTtlInMin"`
+	ClassifierEndpoint string        `yaml:"classifierEndpoint"`
+	Node               string        `yaml:"node"`
+	StatsPollInterval  time.Duration `yaml:"statsPollInternval"`
+	HttpClient         HttpClient    `yaml:"httpClient"`
+	MaxPodEventsAtOnce int           `yaml:"maxPodEventsAtOnce"`
 }
 
 func LoadConfig(path string) (Config, error) {

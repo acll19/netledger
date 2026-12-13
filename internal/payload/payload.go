@@ -21,11 +21,9 @@ func Decode(data []byte) (Flow, error) {
 }
 
 type Flow struct {
-	Entries           []FlowEntry `json:"entries"`
-	AgentNode         string      `json:"agentNode"`
-	StartupTime       int64       `json:"timestamp"`
-	EbpfMapMaxEntries uint32      `json:"ebpfMapMaxSize"`
-	EbpfMapSize       uint32      `json:"epbfMapSize"`
+	Entries     []FlowEntry `json:"entries"`
+	AgentNode   string      `json:"agentNode"`
+	StartupTime int64       `json:"timestamp"`
 }
 
 type FlowEntry struct {
@@ -40,5 +38,4 @@ type FlowEntry struct {
 	SrcPodNamespace string `json:"srcPodNamespace"`
 	DstPodName      string `json:"dstPodName"`
 	DstPodNamespace string `json:"dstPodNamespace"`
-	PodInitiated    uint8  `json:"podInitiated"`
 }

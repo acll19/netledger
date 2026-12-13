@@ -25,11 +25,7 @@ import (
 )
 
 type registeredAgent struct {
-	node               string
-	startupTime        int64
-	lastSeen           time.Time
-	ebpfMapMaxEntries  uint32
-	ebpfMapCurrentSize uint32
+	lastSeen time.Time
 }
 
 type Server struct {
@@ -350,7 +346,7 @@ func (s *Server) handlePayload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	agent := data.AgentNode
-	// detect new agent or update last seen and eBPF map size for existing agent
+	// Detect new agents and update their last-seen time.
 	startupTime := data.StartupTime
 	s.mutex.Lock()
 	if _, exists := s.agentsHeartBeat[agent]; !exists {
@@ -358,31 +354,12 @@ func (s *Server) handlePayload(w http.ResponseWriter, r *http.Request) {
 			"name", agent,
 			"startupTime",
 			startupTime,
-			"ebpfMapMaxEntries",
-			data.EbpfMapMaxEntries,
-			"ebpfMapCurrentSize",
-			data.EbpfMapSize,
 		)
 		s.agentsHeartBeat[agent] = &registeredAgent{
-			node:               agent,
-			startupTime:        startupTime,
-			lastSeen:           time.Now(),
-			ebpfMapMaxEntries:  data.EbpfMapMaxEntries,
-			ebpfMapCurrentSize: data.EbpfMapSize,
+			lastSeen: time.Now(),
 		}
 	} else {
 		s.agentsHeartBeat[agent].lastSeen = time.Now()
-		s.agentsHeartBeat[agent].ebpfMapMaxEntries = data.EbpfMapMaxEntries
-		s.agentsHeartBeat[agent].ebpfMapCurrentSize = data.EbpfMapSize
-		slog.Debug("received heartbeat from agent",
-			"name", agent,
-			"startupTime",
-			startupTime,
-			"ebpfMapMaxEntries",
-			data.EbpfMapMaxEntries,
-			"ebpfMapCurrentSize",
-			data.EbpfMapSize,
-		)
 	}
 	s.mutex.Unlock()
 
@@ -411,8 +388,6 @@ func (s *Server) handlePayload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Describe(ch chan<- *prometheus.Desc) {
 	ch <- metrics.IngressDesc
 	ch <- metrics.EgressDesc
-	ch <- metrics.AgentsEbpfMapMaxEntriesDesc
-	ch <- metrics.AgentsEbpfMapCurrentSizeDesc
 	ch <- metrics.ConfigReloadsDesc
 	ch <- metrics.ConfigHashDesc
 }
@@ -428,7 +403,6 @@ func (s *Server) Collect(ch chan<- prometheus.Metric) {
 			float64(s.Traffic),
 			fk.Namespace,
 			fk.PodName,
-			strconv.FormatBool(fk.PodInitiated),
 			strconv.FormatBool(fk.Internet),
 			strconv.FormatBool(fk.NatGateway),
 			strconv.FormatBool(fk.SameRegion),
@@ -443,31 +417,10 @@ func (s *Server) Collect(ch chan<- prometheus.Metric) {
 			float64(s.Traffic),
 			fk.Namespace,
 			fk.PodName,
-			strconv.FormatBool(fk.PodInitiated),
 			strconv.FormatBool(fk.Internet),
 			strconv.FormatBool(fk.NatGateway),
 			strconv.FormatBool(fk.SameRegion),
 			strconv.FormatBool(fk.SameZone),
-		)
-	}
-
-	for _, agent := range s.agentsHeartBeat {
-		ch <- prometheus.MustNewConstMetric(
-			metrics.AgentsEbpfMapMaxEntriesDesc,
-			prometheus.GaugeValue,
-			float64(agent.ebpfMapMaxEntries),
-			agent.node,
-			strconv.FormatInt(agent.startupTime, 10),
-			"conn_meta",
-		)
-
-		ch <- prometheus.MustNewConstMetric(
-			metrics.AgentsEbpfMapCurrentSizeDesc,
-			prometheus.GaugeValue,
-			float64(agent.ebpfMapCurrentSize),
-			agent.node,
-			strconv.FormatInt(agent.startupTime, 10),
-			"conn_meta",
 		)
 	}
 

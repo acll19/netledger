@@ -7,13 +7,12 @@ type FlowSize struct {
 }
 
 type FlowKey struct {
-	PodName      string
-	Namespace    string
-	Internet     bool
-	SameZone     bool
-	SameRegion   bool
-	PodInitiated bool
-	NatGateway   bool
+	PodName    string
+	Namespace  string
+	Internet   bool
+	SameZone   bool
+	SameRegion bool
+	NatGateway bool
 }
 
 type StatisticMap = map[FlowKey]FlowSize
@@ -27,28 +26,14 @@ var (
 	IngressDesc = prometheus.NewDesc(
 		"netledger_pod_network_ingress_bytes_total",
 		"The amount of traffic ingressed to the pod",
-		[]string{"namespace", "pod_name", "pod_initiated", "internet", "nat_gateway", "same_region", "same_zone"},
+		[]string{"namespace", "pod_name", "internet", "nat_gateway", "same_region", "same_zone"},
 		nil,
 	)
 
 	EgressDesc = prometheus.NewDesc(
 		"netledger_pod_network_egress_bytes_total",
 		"The amount of traffic egressed from the pod",
-		[]string{"namespace", "pod_name", "pod_initiated", "internet", "nat_gateway", "same_region", "same_zone"},
-		nil,
-	)
-
-	AgentsEbpfMapMaxEntriesDesc = prometheus.NewDesc(
-		"netledger_agent_ebpf_map_max_entries",
-		"The max entries of ebpf conn_meta map in the agent",
-		[]string{"node", "startup_time", "map_name"},
-		nil,
-	)
-
-	AgentsEbpfMapCurrentSizeDesc = prometheus.NewDesc(
-		"netledger_agent_ebpf_map_current_size",
-		"The current size of ebpf conn_meta map in the agent",
-		[]string{"node", "startup_time", "map_name"},
+		[]string{"namespace", "pod_name", "internet", "nat_gateway", "same_region", "same_zone"},
 		nil,
 	)
 

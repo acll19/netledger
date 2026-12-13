@@ -32,11 +32,6 @@ func createFlowEntryWithPods(srcIP, dstIP string, srcPort, dstPort uint16, direc
 	entry.DstPodName = dstPodName
 	entry.DstPodNamespace = dstPodNamespace
 
-	if direction == network.Egress {
-		entry.PodInitiated = 1
-	} else {
-		entry.PodInitiated = 0
-	}
 	return entry
 }
 
@@ -155,12 +150,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     true,
-			SameRegion:   true,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   true,
+			SameRegion: true,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
 	})
@@ -177,12 +171,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   true,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: true,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
 	})
@@ -199,12 +192,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
 	})
@@ -221,36 +213,12 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     true,
-			NatGateway:   true,
-		}
-		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify traffic as nat_gateway when both internet and pod_initiated are true", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "8.8.8.8", 8000, 53, network.Egress, 2000, 1000,
-			"pod-1", "default", "external-dns", "external",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     true,
-			NatGateway:   true,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   true,
+			NatGateway: true,
 		}
 		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
 	})
@@ -267,12 +235,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
 	})
@@ -289,12 +256,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: false,
-			SameZone:     true,
-			SameRegion:   true,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   true,
+			SameRegion: true,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
 	})
@@ -311,12 +277,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: false,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     true,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   true,
 		}
 		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
 	})
@@ -333,12 +298,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: false,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
 	})
@@ -374,12 +338,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 2)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     true,
-			SameRegion:   true,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   true,
+			SameRegion: true,
+			Internet:   false,
 		}
 
 		assert.Equal(t, uint64(3000), opts.EgStatistics[flowKey].Traffic)
@@ -396,12 +359,11 @@ func TestClassify(t *testing.T) {
 		Classify(data, opts)
 
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(5000), opts.EgStatistics[flowKey].Traffic)
 	})
@@ -417,17 +379,16 @@ func TestClassify(t *testing.T) {
 		Classify(data, opts)
 
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: false,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(5000), opts.IngStatistics[flowKey].Traffic)
 	})
 
-	t.Run("should update both egress and ingress statistics when processing egress entry", func(t *testing.T) {
+	t.Run("should update only egress statistics when processing egress entry", func(t *testing.T) {
 		opts := createTestClassifyOptions(createDefaultConfig())
 		entry := createFlowEntryWithPods(
 			"10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
@@ -438,18 +399,17 @@ func TestClassify(t *testing.T) {
 		Classify(data, opts)
 
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     true,
-			SameRegion:   true,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   true,
+			SameRegion: true,
+			Internet:   false,
 		}
 		assert.Equal(t, uint64(1000), opts.EgStatistics[flowKey].Traffic)
-		assert.Equal(t, uint64(500), opts.IngStatistics[flowKey].Traffic)
+		assert.NotContains(t, opts.IngStatistics, flowKey)
 	})
 
-	t.Run("should update both ingress and egress statistics when processing ingress entry", func(t *testing.T) {
+	t.Run("should update only ingress statistics when processing ingress entry", func(t *testing.T) {
 		opts := createTestClassifyOptions(createDefaultConfig())
 		entry := createFlowEntryWithPods(
 			"10.0.1.2", "10.0.1.1", 9000, 8000, network.Ingress, 500, 1000,
@@ -460,15 +420,14 @@ func TestClassify(t *testing.T) {
 		Classify(data, opts)
 
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: false,
-			SameZone:     true,
-			SameRegion:   true,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   true,
+			SameRegion: true,
+			Internet:   false,
 		}
-		assert.Equal(t, uint64(500), opts.EgStatistics[flowKey].Traffic)
 		assert.Equal(t, uint64(1000), opts.IngStatistics[flowKey].Traffic)
+		assert.NotContains(t, opts.EgStatistics, flowKey)
 	})
 
 	t.Run("should mark traffic as internet when destination is internet address for egress", func(t *testing.T) {
@@ -483,13 +442,12 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     true,
-			NatGateway:   true,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   true,
+			NatGateway: true,
 		}
 		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
 	})
@@ -506,12 +464,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: false,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     true,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   true,
 		}
 		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
 	})
@@ -570,12 +527,11 @@ func TestClassify(t *testing.T) {
 
 		require.Len(t, result, 1)
 		flowKey := metrics.FlowKey{
-			PodName:      "pod-1",
-			Namespace:    "default",
-			PodInitiated: true,
-			SameZone:     false,
-			SameRegion:   false,
-			Internet:     false,
+			PodName:    "pod-1",
+			Namespace:  "default",
+			SameZone:   false,
+			SameRegion: false,
+			Internet:   false,
 		}
 		_, found := opts.EgStatistics[flowKey]
 		assert.True(t, found)

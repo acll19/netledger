@@ -47,7 +47,6 @@ data:
       timeout: 5s
       keepAlive: true
     maxPodEventsAtOnce: 100
-    staleConnectionsCleanupIntervalInSec: 60
 ---
 apiVersion: apps/v1
 kind: DaemonSet

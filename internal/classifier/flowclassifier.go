@@ -22,16 +22,14 @@ type NodeInfo struct {
 }
 
 type FlowLog struct {
-	Src          string
-	SrcIP        netip.Addr
-	SrcPort      int
-	Dst          string
-	DstIP        netip.Addr
-	DstPort      int
-	Direction    int
-	Bytes        uint64
-	PodInitiated int
-	NatGateway   bool
+	Src       string
+	SrcIP     netip.Addr
+	SrcPort   int
+	Dst       string
+	DstIP     netip.Addr
+	DstPort   int
+	Direction int
+	Bytes     uint64
 }
 
 type ClassifyOptions struct {
@@ -72,11 +70,6 @@ func Classify(data payload.Flow, opts ClassifyOptions) []FlowLog {
 		dstParsed, _ = netip.ParseAddr(dstIp)
 
 		flowKey := metrics.FlowKey{}
-		flowKey.PodInitiated = true
-		if entry.PodInitiated == 0 {
-			flowKey.PodInitiated = false
-			flowKey.NatGateway = false
-		}
 
 		switch entry.Direction {
 		case network.Egress:
@@ -84,10 +77,11 @@ func Classify(data payload.Flow, opts ClassifyOptions) []FlowLog {
 			if !classified {
 				isInternet := network.IsInternetIP(dstParsed)
 				flowKey.Internet = isInternet
-				flowKey.NatGateway = isInternet && flowKey.PodInitiated
 				flowKey.SameRegion = srcRegion == dstRegion
 				flowKey.SameZone = srcZone == dstZone
 			}
+			// TODO: Determine if the flow is going through a NAT gateway. For now, we assume it is not.
+			flowKey.NatGateway = false
 
 			flowKey.PodName = srcPod.Name
 			flowKey.Namespace = srcPod.Namespace
@@ -97,21 +91,16 @@ func Classify(data payload.Flow, opts ClassifyOptions) []FlowLog {
 			opts.EgStatistics[flowKey] = metrics.FlowSize{
 				Traffic: entry.TxBytes + currentFlow.Traffic,
 			}
-
-			currentFlow = opts.IngStatistics[flowKey]
-			opts.IngStatistics[flowKey] = metrics.FlowSize{
-				Traffic: entry.RxBytes + currentFlow.Traffic,
-			}
 			opts.Mutex.Unlock()
 		case network.Ingress:
 			classified := doClassify(srcParsed, dstRegion, dstZone, &flowKey, opts.Matcher)
 			if !classified {
 				isInternet := network.IsInternetIP(srcParsed)
 				flowKey.Internet = isInternet
-				flowKey.NatGateway = isInternet && flowKey.PodInitiated
 				flowKey.SameRegion = srcRegion == dstRegion
 				flowKey.SameZone = srcZone == dstZone
 			}
+			flowKey.NatGateway = false
 
 			flowKey.PodName = dstPod.Name
 			flowKey.Namespace = dstPod.Namespace
@@ -121,24 +110,18 @@ func Classify(data payload.Flow, opts ClassifyOptions) []FlowLog {
 			opts.IngStatistics[flowKey] = metrics.FlowSize{
 				Traffic: entry.RxBytes + currentFlow.Traffic,
 			}
-
-			currentFlow = opts.EgStatistics[flowKey]
-			opts.EgStatistics[flowKey] = metrics.FlowSize{
-				Traffic: entry.TxBytes + currentFlow.Traffic,
-			}
 			opts.Mutex.Unlock()
 		}
 
 		flowLogs = append(flowLogs, FlowLog{
-			Src:          fmt.Sprintf("%s/%s", srcPod.Namespace, srcPod.Name),
-			SrcIP:        srcParsed,
-			SrcPort:      int(entry.SrcPort),
-			Dst:          fmt.Sprintf("%s/%s", dstPod.Namespace, dstPod.Name),
-			DstIP:        dstParsed,
-			DstPort:      int(entry.DstPort),
-			Direction:    int(entry.Direction),
-			PodInitiated: int(entry.PodInitiated),
-			Bytes:        entry.TxBytes + entry.RxBytes,
+			Src:       fmt.Sprintf("%s/%s", srcPod.Namespace, srcPod.Name),
+			SrcIP:     srcParsed,
+			SrcPort:   int(entry.SrcPort),
+			Dst:       fmt.Sprintf("%s/%s", dstPod.Namespace, dstPod.Name),
+			DstIP:     dstParsed,
+			DstPort:   int(entry.DstPort),
+			Direction: int(entry.Direction),
+			Bytes:     entry.TxBytes + entry.RxBytes,
 		})
 	}
 	return flowLogs
@@ -174,7 +157,6 @@ func doClassify(ip netip.Addr, region, zone string, flowKey *metrics.FlowKey, ma
 		flowKey.Internet = true
 		flowKey.SameRegion = false
 		flowKey.SameZone = false
-		flowKey.NatGateway = flowKey.PodInitiated
 		return true
 	}
 
