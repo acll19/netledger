@@ -42,6 +42,37 @@ func TestPodForFlowUsesEndpointIPWhenCgroupDoesNotMatch(t *testing.T) {
 	require.Same(t, classifierPod, a.podForFlow(key))
 }
 
+func TestPodForFlowPrefersCgroupForHostNetworkPod(t *testing.T) {
+	hostNetworkPod := &kubernetes.PodMeta{
+		Name:        "host-network",
+		Namespace:   "default",
+		UID:         types.UID("host-network-uid"),
+		HostNetwork: true,
+	}
+	otherPod := &kubernetes.PodMeta{
+		Name:      "other",
+		Namespace: "default",
+		UID:       types.UID("other-uid"),
+	}
+	a := &Agent{
+		cgroupToPodCache: map[uint64]*kubernetes.PodMeta{
+			42: hostNetworkPod,
+		},
+		podIPToPodCache: map[string]map[string]*kubernetes.PodMeta{
+			"10.244.2.169": {
+				string(otherPod.UID): otherPod,
+			},
+		},
+	}
+	key := bpf.NetLedgerConnStatsKey{
+		ConnDirection: network.Ingress,
+		CgroupId:      42,
+	}
+	key.Tuple.DstIp = binary.LittleEndian.Uint32(net.ParseIP("10.244.2.169").To4())
+
+	require.Same(t, hostNetworkPod, a.podForFlow(key))
+}
+
 func TestPodForFlowFallsBackToUniqueEndpointIP(t *testing.T) {
 	classifierPod := &kubernetes.PodMeta{
 		Name:      "classifier",

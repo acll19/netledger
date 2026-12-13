@@ -56,9 +56,10 @@ func CacheCgroupIDToPod(pod *v1.Pod, cgroupToPodCache map[uint64]*kubernetes.Pod
 		}
 
 		cgroupToPodCache[cgroupID] = &kubernetes.PodMeta{
-			Name:      pod.Name,
-			Namespace: pod.Namespace,
-			UID:       pod.UID,
+			Name:        pod.Name,
+			Namespace:   pod.Namespace,
+			UID:         pod.UID,
+			HostNetwork: pod.Spec.HostNetwork,
 		}
 		podToCgroupCache[podUID] = append(podToCgroupCache[podUID], cgroupID)
 	}

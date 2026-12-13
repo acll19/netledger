@@ -10,9 +10,10 @@ import (
 )
 
 type PodMeta struct {
-	Name      string
-	Namespace string
-	UID       types.UID
+	Name        string
+	Namespace   string
+	UID         types.UID
+	HostNetwork bool
 }
 
 func WatchPods(stopCh kubernetes.StopChannel,
@@ -38,6 +39,9 @@ func WatchPods(stopCh kubernetes.StopChannel,
 					Name:      pod.Name,
 					Namespace: pod.Namespace,
 					UID:       pod.UID,
+				},
+				Spec: v1.PodSpec{
+					HostNetwork: pod.Spec.HostNetwork,
 				},
 				Status: v1.PodStatus{
 					PodIP:                      pod.Status.PodIP,

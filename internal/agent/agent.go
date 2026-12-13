@@ -328,6 +328,11 @@ func (a *Agent) sendDataToServer(ctx context.Context, flowEntries []payload.Flow
 }
 
 func (a *Agent) podForFlow(key bpf.NetLedgerConnStatsKey) *kubernetes.PodMeta {
+	cgroupPod := a.cgroupToPodCache[key.CgroupId]
+	if cgroupPod != nil && cgroupPod.HostNetwork {
+		return cgroupPod
+	}
+
 	var endpointIP uint32
 	switch key.ConnDirection {
 	case network.Egress:
@@ -347,7 +352,7 @@ func (a *Agent) podForFlow(key bpf.NetLedgerConnStatsKey) *kubernetes.PodMeta {
 		}
 	}
 
-	return a.cgroupToPodCache[key.CgroupId]
+	return cgroupPod
 }
 
 func (a *Agent) cachePodIPs(pod *v1.Pod) {
@@ -355,9 +360,10 @@ func (a *Agent) cachePodIPs(pod *v1.Pod) {
 	a.removePodIPs(uid)
 
 	podMeta := &kubernetes.PodMeta{
-		Name:      pod.Name,
-		Namespace: pod.Namespace,
-		UID:       pod.UID,
+		Name:        pod.Name,
+		Namespace:   pod.Namespace,
+		UID:         pod.UID,
+		HostNetwork: pod.Spec.HostNetwork,
 	}
 	ips := make(map[string]struct{})
 	rawIPs := []string{pod.Status.PodIP}
