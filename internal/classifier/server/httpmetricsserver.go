@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"sync"
@@ -44,9 +45,7 @@ func (s *HTTPMetricsServer) SetStatistics(ingress, egress metrics.StatisticMap) 
 
 func copyStatistics(source metrics.StatisticMap) metrics.StatisticMap {
 	statistics := make(metrics.StatisticMap, len(source))
-	for key, value := range source {
-		statistics[key] = value
-	}
+	maps.Copy(statistics, source)
 	return statistics
 }
 

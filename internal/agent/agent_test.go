@@ -3,11 +3,13 @@ package agent
 import (
 	"encoding/binary"
 	"net"
+	"sync"
 	"testing"
 
 	"github.com/acll19/netledger/internal/agent/bpf"
 	"github.com/acll19/netledger/internal/agent/kubernetes"
 	"github.com/acll19/netledger/internal/classifier"
+	"github.com/acll19/netledger/internal/classifier/metrics"
 	httpmetricsserver "github.com/acll19/netledger/internal/classifier/server"
 	"github.com/acll19/netledger/internal/network"
 	"github.com/acll19/netledger/internal/payload"
@@ -34,7 +36,6 @@ func TestClassifySnapshotUsesAgentLocalMetadataAndReplacesMetrics(t *testing.T) 
 		Name:      "pod-1",
 		Namespace: "default",
 	}
-
 	entry := payload.FlowEntry{
 		Direction:       network.Egress,
 		SrcIP:           "10.0.0.1",
@@ -43,10 +44,25 @@ func TestClassifySnapshotUsesAgentLocalMetadataAndReplacesMetrics(t *testing.T) 
 		SrcPodName:      "pod-1",
 		SrcPodNamespace: "default",
 	}
-	a.classifySnapshot(payload.Flow{Entries: []payload.FlowEntry{entry}})
+	sample := entry
+	secondSample := sample
+	secondSample.TxBytes = 50
+	ingStatistics := make(metrics.StatisticMap)
+	egStatistics := make(metrics.StatisticMap)
+	var statisticsMu sync.RWMutex
+	classifyOptions := a.classificationOptions(ingStatistics, egStatistics, &statisticsMu)
+	classifier.Classify(sample, classifyOptions)
+	classifier.Classify(secondSample, classifyOptions)
+	a.httpMetricsServer.SetStatistics(ingStatistics, egStatistics)
 
-	entry.TxBytes = 150
-	a.classifySnapshot(payload.Flow{Entries: []payload.FlowEntry{entry}})
+	sample.TxBytes = 150
+	secondSample.TxBytes = 75
+	ingStatistics = make(metrics.StatisticMap)
+	egStatistics = make(metrics.StatisticMap)
+	classifyOptions = a.classificationOptions(ingStatistics, egStatistics, &statisticsMu)
+	classifier.Classify(sample, classifyOptions)
+	classifier.Classify(secondSample, classifyOptions)
+	a.httpMetricsServer.SetStatistics(ingStatistics, egStatistics)
 
 	registry := prometheus.NewRegistry()
 	registry.MustRegister(a.httpMetricsServer)
@@ -64,7 +80,7 @@ func TestClassifySnapshotUsesAgentLocalMetadataAndReplacesMetrics(t *testing.T) 
 		}
 		require.Equal(t, "default", labels["namespace"])
 		require.Equal(t, "pod-1", labels["pod_name"])
-		require.Equal(t, 150.0, metric.GetCounter().GetValue())
+		require.Equal(t, 225.0, metric.GetCounter().GetValue())
 		return
 	}
 	t.Fatal("egress metric was not exposed")

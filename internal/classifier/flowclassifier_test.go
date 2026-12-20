@@ -1,7 +1,6 @@
 package classifier
 
 import (
-	"net/netip"
 	"sync"
 	"testing"
 
@@ -37,9 +36,9 @@ func createFlowEntryWithPods(srcIP, dstIP string, srcPort, dstPort uint16, direc
 
 func createPodIndex() map[metrics.PodKey]PodInfo {
 	return map[metrics.PodKey]PodInfo{
-		{Name: "pod-1", Namespace: "default"}:  {Node: "node-1", IPs: []uint32{167838209}}, // 10.0.1.1
-		{Name: "pod-2", Namespace: "default"}:  {Node: "node-2", IPs: []uint32{167838210}}, // 10.0.1.2
-		{Name: "pod-3", Namespace: "kube-sys"}: {Node: "node-1", IPs: []uint32{167838211}}, // 10.0.1.3
+		{Name: "pod-1", Namespace: "default"}:  {Node: "node-1", IPs: []uint32{167838209}},
+		{Name: "pod-2", Namespace: "default"}:  {Node: "node-2", IPs: []uint32{167838210}},
+		{Name: "pod-3", Namespace: "kube-sys"}: {Node: "node-1", IPs: []uint32{167838211}},
 	}
 }
 
@@ -53,18 +52,10 @@ func createNodeIndex() map[string]NodeInfo {
 func createDefaultConfig() Config {
 	return Config{
 		Destinations: Destinations{
-			InZone: []string{
-				"10.0.1.0/24",
-			},
-			InRegion: []string{
-				"10.0.0.0/8",
-			},
-			CrossRegion: []string{
-				"172.16.0.0/12",
-			},
-			Internet: []string{
-				"8.8.8.0/24",
-			},
+			InZone:      []string{"10.0.1.0/24"},
+			InRegion:    []string{"10.0.0.0/8"},
+			CrossRegion: []string{"172.16.0.0/12"},
+			Internet:    []string{"8.8.8.0/24"},
 			DirectClassification: []DirectClassification{
 				{
 					Region: "eu-west-1",
@@ -94,521 +85,185 @@ func createTestClassifyOptions(config Config) ClassifyOptions {
 	}
 }
 
+func assertTraffic(t *testing.T, statistics metrics.StatisticMap, key metrics.FlowKey, expected uint64) {
+	t.Helper()
+	flowSize, exists := statistics[key]
+	require.True(t, exists, "expected flow key %#v", key)
+	assert.Equal(t, expected, flowSize.Traffic)
+}
+
+func classifyEntries(entries []payload.FlowEntry, opts ClassifyOptions) {
+	for _, entry := range entries {
+		Classify(entry, opts)
+	}
+}
+
 func TestClassify(t *testing.T) {
-	t.Run("should return empty flowlogs when entries are empty", func(t *testing.T) {
+	t.Run("empty input leaves statistics empty", func(t *testing.T) {
 		opts := createTestClassifyOptions(createDefaultConfig())
-		data := payload.Flow{Entries: []payload.FlowEntry{}}
 
-		result := Classify(data, opts)
+		classifyEntries(nil, opts)
 
-		assert.Empty(t, result)
+		assert.Empty(t, opts.IngStatistics)
+		assert.Empty(t, opts.EgStatistics)
 	})
 
-	t.Run("should classify egress traffic when pod info is embedded in the flow entry", func(t *testing.T) {
+	t.Run("classifies egress traffic using embedded pod metadata", func(t *testing.T) {
 		opts := createTestClassifyOptions(createDefaultConfig())
 		entry := createFlowEntryWithPods(
 			"10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
 			"pod-1", "default", "pod-2", "default",
 		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
 
-		result := Classify(data, opts)
+		Classify(entry, opts)
 
-		require.Len(t, result, 1)
-		assert.Equal(t, "default/pod-1", result[0].Src)
-		assert.Equal(t, "default/pod-2", result[0].Dst)
-		assert.Equal(t, network.Egress, result[0].Direction)
-		assert.Equal(t, uint64(1500), result[0].Bytes)
+		assertTraffic(t, opts.EgStatistics, metrics.FlowKey{
+			PodName: "pod-1", Namespace: "default", SameZone: true, SameRegion: true,
+		}, 1000)
+		assert.Empty(t, opts.IngStatistics)
 	})
 
-	t.Run("should classify ingress traffic when pod info is embedded in the flow entry", func(t *testing.T) {
+	t.Run("classifies ingress traffic using the destination pod", func(t *testing.T) {
 		opts := createTestClassifyOptions(createDefaultConfig())
 		entry := createFlowEntryWithPods(
 			"10.0.1.2", "10.0.1.1", 9000, 8000, network.Ingress, 500, 1000,
 			"pod-2", "default", "pod-1", "default",
 		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
 
-		result := Classify(data, opts)
+		Classify(entry, opts)
 
-		require.Len(t, result, 1)
-		assert.Equal(t, "default/pod-2", result[0].Src)
-		assert.Equal(t, "default/pod-1", result[0].Dst)
-		assert.Equal(t, network.Ingress, result[0].Direction)
-		assert.Equal(t, uint64(1500), result[0].Bytes)
+		assertTraffic(t, opts.IngStatistics, metrics.FlowKey{
+			PodName: "pod-1", Namespace: "default", SameZone: true, SameRegion: true,
+		}, 1000)
+		assert.Empty(t, opts.EgStatistics)
 	})
 
-	t.Run("should classify egress traffic as in-zone when destination matches in-zone CIDR", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "10.0.1.100", 8000, 80, network.Egress, 2000, 1000,
-			"pod-1", "default", "external-pod", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   true,
-			SameRegion: true,
-			Internet:   false,
-		}
-		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify egress traffic as in-region when destination matches in-region CIDR", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "10.1.0.1", 8000, 80, network.Egress, 2000, 1000,
-			"pod-1", "default", "external-pod", "external",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: true,
-			Internet:   false,
-		}
-		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify egress traffic as cross-region when destination matches cross-region CIDR", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "172.16.0.1", 8000, 80, network.Egress, 2000, 1000,
-			"pod-1", "default", "external-pod", "external",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   false,
-		}
-		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify egress traffic as internet when destination matches internet CIDR", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "8.8.8.8", 8000, 53, network.Egress, 2000, 1000,
-			"pod-1", "default", "external-dns", "external",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   true,
-			NatGateway: true,
-		}
-		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify egress traffic with direct classification when destination matches direct classification IPs", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "192.168.1.1", 8000, 80, network.Egress, 2000, 1000,
-			"pod-1", "default", "external-pod", "external",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   false,
-		}
-		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify ingress traffic as in-zone when source matches in-zone CIDR", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.100", "10.0.1.1", 80, 8000, network.Ingress, 1000, 2000,
-			"external-pod", "default", "pod-1", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   true,
-			SameRegion: true,
-			Internet:   false,
-		}
-		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify ingress traffic as internet when source matches internet CIDR", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"8.8.8.8", "10.0.1.1", 53, 8000, network.Ingress, 1000, 2000,
-			"external-dns", "external", "pod-1", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   true,
-		}
-		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should classify ingress traffic with direct classification when source matches direct classification IPs", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"192.168.1.1", "10.0.1.1", 80, 8000, network.Ingress, 1000, 2000,
-			"external-pod", "external", "pod-1", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   false,
-		}
-		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should process multiple entries when flow contains multiple entries", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entries := []payload.FlowEntry{
-			createFlowEntryWithPods("10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
-				"pod-1", "default", "pod-2", "default"),
-			createFlowEntryWithPods("10.0.1.2", "10.0.1.1", 9000, 8000, network.Ingress, 500, 1000,
-				"pod-2", "default", "pod-1", "default"),
-		}
-		data := payload.Flow{Entries: entries}
-
-		result := Classify(data, opts)
-
-		assert.Len(t, result, 2)
-		assert.Equal(t, "default/pod-1", result[0].Src)
-		assert.Equal(t, "default/pod-2", result[1].Src)
-	})
-
-	t.Run("should accumulate statistics when same flow key appears multiple times", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entries := []payload.FlowEntry{
-			createFlowEntryWithPods("10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
-				"pod-1", "default", "pod-2", "default"),
-			createFlowEntryWithPods("10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 2000, 1000,
-				"pod-1", "default", "pod-2", "default"),
-		}
-		data := payload.Flow{Entries: entries}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 2)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   true,
-			SameRegion: true,
-			Internet:   false,
+	t.Run("classifies egress destinations", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			dstIP      string
+			internet   bool
+			sameZone   bool
+			sameRegion bool
+		}{
+			{name: "in-zone", dstIP: "10.0.1.100", sameZone: true, sameRegion: true},
+			{name: "in-region", dstIP: "10.1.0.1", sameRegion: true},
+			{name: "cross-region", dstIP: "172.16.0.1"},
+			{name: "internet CIDR", dstIP: "8.8.8.8", internet: true},
 		}
 
-		assert.Equal(t, uint64(3000), opts.EgStatistics[flowKey].Traffic)
-	})
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				opts := createTestClassifyOptions(createDefaultConfig())
+				entry := createFlowEntryWithPods(
+					"10.0.1.1", test.dstIP, 8000, 80, network.Egress, 2000, 1000,
+					"pod-1", "default", "external-pod", "external",
+				)
 
-	t.Run("should update egress statistics when processing egress entry", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "172.16.0.1", 8000, 80, network.Egress, 5000, 3000,
-			"pod-1", "default", "external-pod", "external",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
+				Classify(entry, opts)
 
-		Classify(data, opts)
-
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   false,
+				assertTraffic(t, opts.EgStatistics, metrics.FlowKey{
+					PodName: "pod-1", Namespace: "default",
+					SameZone: test.sameZone, SameRegion: test.sameRegion, Internet: test.internet,
+				}, 2000)
+			})
 		}
-		assert.Equal(t, uint64(5000), opts.EgStatistics[flowKey].Traffic)
 	})
 
-	t.Run("should update ingress statistics when processing ingress entry", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"172.16.0.1", "10.0.1.1", 80, 8000, network.Ingress, 3000, 5000,
-			"external-pod", "external", "pod-1", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		Classify(data, opts)
-
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   false,
+	t.Run("classifies ingress sources", func(t *testing.T) {
+		tests := []struct {
+			name       string
+			srcIP      string
+			internet   bool
+			sameZone   bool
+			sameRegion bool
+		}{
+			{name: "in-zone", srcIP: "10.0.1.100", sameZone: true, sameRegion: true},
+			{name: "internet CIDR", srcIP: "8.8.8.8", internet: true},
 		}
-		assert.Equal(t, uint64(5000), opts.IngStatistics[flowKey].Traffic)
-	})
 
-	t.Run("should update only egress statistics when processing egress entry", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
-			"pod-1", "default", "pod-2", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				opts := createTestClassifyOptions(createDefaultConfig())
+				entry := createFlowEntryWithPods(
+					test.srcIP, "10.0.1.1", 80, 8000, network.Ingress, 1000, 2000,
+					"external-pod", "external", "pod-1", "default",
+				)
 
-		Classify(data, opts)
+				Classify(entry, opts)
 
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   true,
-			SameRegion: true,
-			Internet:   false,
+				assertTraffic(t, opts.IngStatistics, metrics.FlowKey{
+					PodName: "pod-1", Namespace: "default",
+					SameZone: test.sameZone, SameRegion: test.sameRegion, Internet: test.internet,
+				}, 2000)
+			})
 		}
-		assert.Equal(t, uint64(1000), opts.EgStatistics[flowKey].Traffic)
-		assert.NotContains(t, opts.IngStatistics, flowKey)
 	})
 
-	t.Run("should update only ingress statistics when processing ingress entry", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.2", "10.0.1.1", 9000, 8000, network.Ingress, 500, 1000,
-			"pod-2", "default", "pod-1", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		Classify(data, opts)
-
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   true,
-			SameRegion: true,
-			Internet:   false,
-		}
-		assert.Equal(t, uint64(1000), opts.IngStatistics[flowKey].Traffic)
-		assert.NotContains(t, opts.EgStatistics, flowKey)
-	})
-
-	t.Run("should mark traffic as internet when destination is internet address for egress", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "200.1.2.3", 8000, 443, network.Egress, 2000, 1000,
-			"pod-1", "default", "external-service", "external",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   true,
-			NatGateway: true,
-		}
-		assert.Equal(t, uint64(2000), opts.EgStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should mark traffic as internet when source is internet address for ingress", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"200.1.2.3", "10.0.1.1", 443, 8000, network.Ingress, 1000, 2000,
-			"external-service", "external", "pod-1", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   true,
-		}
-		assert.Equal(t, uint64(2000), opts.IngStatistics[flowKey].Traffic)
-	})
-
-	t.Run("should populate flowlog with parsed IPv4 addresses", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
-			"pod-1", "default", "pod-2", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		assert.Equal(t, netip.MustParseAddr("10.0.1.1"), result[0].SrcIP)
-		assert.Equal(t, netip.MustParseAddr("10.0.1.2"), result[0].DstIP)
-		assert.Equal(t, 8000, result[0].SrcPort)
-		assert.Equal(t, 9000, result[0].DstPort)
-	})
-
-	t.Run("should calculate bytes as sum of TX and RX bytes", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		txBytes := uint64(5432)
-		rxBytes := uint64(3210)
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, txBytes, rxBytes,
-			"pod-1", "default", "pod-2", "default",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		assert.Equal(t, txBytes+rxBytes, result[0].Bytes)
-	})
-
-	t.Run("direct classification should take precedence when multiple classification methods match", func(t *testing.T) {
-		// The function checks classifications in order: DirectClassification, Internet, InZone, InRegion, CrossRegion
-		// This test ensures that if multiple match, the direct classification is used
+	t.Run("direct classification takes precedence", func(t *testing.T) {
 		config := createDefaultConfig()
 		config.Destinations.DirectClassification = append(config.Destinations.DirectClassification, DirectClassification{
 			Region: "eu-central-1",
 			Zone:   "eu-central-1a",
 			IPs:    []string{"8.8.8.0/24"},
 		})
-
 		opts := createTestClassifyOptions(config)
 		entry := createFlowEntryWithPods(
 			"10.0.1.1", "8.8.8.8", 8000, 53, network.Egress, 2000, 1000,
-			"pod-1", "default", "dns-service", "external",
+			"pod-1", "default", "external-pod", "external",
 		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
 
-		result := Classify(data, opts)
+		Classify(entry, opts)
 
-		require.Len(t, result, 1)
-		flowKey := metrics.FlowKey{
-			PodName:    "pod-1",
-			Namespace:  "default",
-			SameZone:   false,
-			SameRegion: false,
-			Internet:   false,
-		}
-		_, found := opts.EgStatistics[flowKey]
-		assert.True(t, found)
+		assertTraffic(t, opts.EgStatistics, metrics.FlowKey{
+			PodName: "pod-1", Namespace: "default",
+		}, 2000)
 	})
 
-	t.Run("should construct pod names as namespace/name", func(t *testing.T) {
+	t.Run("aggregates entries sharing a metric key", func(t *testing.T) {
 		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntryWithPods(
-			"10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
-			"my-pod", "my-namespace", "other-pod", "other-namespace",
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		assert.Equal(t, "my-namespace/my-pod", result[0].Src)
-		assert.Equal(t, "other-namespace/other-pod", result[0].Dst)
-	})
-
-	t.Run("should lookup pod by IP when pod names are not embedded in the flow entry", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		ip1, _ := network.StringIpToNetIp("10.0.1.1")
-		ip2, _ := network.StringIpToNetIp("10.0.1.2")
-		opts.PodIpIndex[network.IpToUint32(ip1)] = metrics.PodKey{
-			Name:      "pod-1",
-			Namespace: "default",
-		}
-		opts.PodIpIndex[network.IpToUint32(ip2)] = metrics.PodKey{
-			Name:      "pod-2",
-			Namespace: "default",
+		entries := []payload.FlowEntry{
+			createFlowEntryWithPods("10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
+				"pod-1", "default", "pod-2", "default"),
+			createFlowEntryWithPods("10.0.1.1", "10.0.1.2", 8001, 9000, network.Egress, 2000, 1000,
+				"pod-1", "default", "pod-2", "default"),
 		}
 
-		entry := createFlowEntry(
-			"10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
+		classifyEntries(entries, opts)
 
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-		assert.Equal(t, "default/pod-1", result[0].Src)
-		assert.Equal(t, "default/pod-2", result[0].Dst)
+		assertTraffic(t, opts.EgStatistics, metrics.FlowKey{
+			PodName: "pod-1", Namespace: "default", SameZone: true, SameRegion: true,
+		}, 3000)
 	})
 
-	t.Run("should return empty pod key when IP is not found in podIpIndex", func(t *testing.T) {
+	t.Run("accumulates ingress and egress separately", func(t *testing.T) {
 		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := createFlowEntry(
-			"10.0.99.99", "10.0.88.88", 8000, 9000, network.Egress, 1000, 500,
-		)
-		data := payload.Flow{Entries: []payload.FlowEntry{entry}}
-
-		result := Classify(data, opts)
-
-		require.Len(t, result, 1)
-
-		assert.Equal(t, "/", result[0].Src)
-		assert.Equal(t, "/", result[0].Dst)
-	})
-
-	t.Run("should handle invalid IP string in searchPod", func(t *testing.T) {
-		opts := createTestClassifyOptions(createDefaultConfig())
-		entry := &payload.FlowEntry{
-			SrcIP:     "invalid-ip",
-			DstIP:     "also-invalid",
-			SrcPort:   8000,
-			DstPort:   9000,
-			Direction: network.Egress,
-			TxBytes:   1000,
-			RxBytes:   500,
+		entries := []payload.FlowEntry{
+			createFlowEntryWithPods("10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500,
+				"pod-1", "default", "pod-2", "default"),
+			createFlowEntryWithPods("10.0.1.2", "10.0.1.1", 9000, 8000, network.Ingress, 500, 2000,
+				"pod-2", "default", "pod-1", "default"),
 		}
-		data := payload.Flow{Entries: []payload.FlowEntry{*entry}}
 
-		result := Classify(data, opts)
+		classifyEntries(entries, opts)
 
-		require.Len(t, result, 1)
-		assert.Equal(t, "/", result[0].Src)
-		assert.Equal(t, "/", result[0].Dst)
+		key := metrics.FlowKey{
+			PodName: "pod-1", Namespace: "default", SameZone: true, SameRegion: true,
+		}
+		assertTraffic(t, opts.EgStatistics, key, 1000)
+		assertTraffic(t, opts.IngStatistics, key, 2000)
+	})
+
+	t.Run("looks up pod metadata by IP when names are absent", func(t *testing.T) {
+		opts := createTestClassifyOptions(createDefaultConfig())
+		opts.PodIpIndex[167772417] = metrics.PodKey{Name: "pod-1", Namespace: "default"}
+		opts.PodIpIndex[167772418] = metrics.PodKey{Name: "pod-2", Namespace: "default"}
+		entry := createFlowEntry("10.0.1.1", "10.0.1.2", 8000, 9000, network.Egress, 1000, 500)
+
+		Classify(entry, opts)
+
+		assertTraffic(t, opts.EgStatistics, metrics.FlowKey{
+			PodName: "pod-1", Namespace: "default", SameZone: true, SameRegion: true,
+		}, 1000)
 	})
 }

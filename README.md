@@ -26,7 +26,7 @@ NetLedger runs an agent on each Kubernetes node:
 
 - Only IPv4 traffic is currently supported.
 - Only TCP and UDP traffic is currently supported.
-- The pinned flow-statistics map keeps cumulative counters and uses LRU eviction. Each agent classifies the current map snapshot; an LRU eviction can make an exported counter decrease, which Prometheus treats as a counter reset. Counters not yet observed by userspace can also be lost if their map entries are evicted.
+- The pinned flow-statistics map keeps cumulative counters and uses LRU eviction. Each agent rebuilds its pod metrics by summing counters from the entries currently retained in the map. Bytes on entries evicted before a poll may be lost, and evictions can make an exported aggregate decrease, which Prometheus may interpret as a counter reset.
 
 ## Deploy
 

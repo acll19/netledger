@@ -223,7 +223,10 @@ func (a *Agent) Start() error {
 			}
 			return nil
 		case <-ticker.C:
-			entries := make([]payload.FlowEntry, 0, batch)
+			ingStatistics := make(metrics.StatisticMap)
+			egStatistics := make(metrics.StatisticMap)
+			var statisticsMu sync.RWMutex
+			classifyOptions := a.classificationOptions(ingStatistics, egStatistics, &statisticsMu)
 			opts := &ebpf.BatchOptions{}
 			cursor := new(ebpf.MapBatchCursor)
 			snapshotComplete := true
@@ -317,7 +320,7 @@ func (a *Agent) Start() error {
 						DstPodName:        dstPod,
 						DstPodNamespace:   dstNs,
 					}
-					entries = append(entries, entry)
+					classifier.Classify(entry, classifyOptions)
 				}
 
 				// BatchLookup can return both a positive count and ErrKeyNotExist when the final batch is partial.
@@ -334,16 +337,15 @@ func (a *Agent) Start() error {
 			if !snapshotComplete {
 				continue
 			}
-			a.classifySnapshot(payload.Flow{
-				AgentNode:   a.Node,
-				StartupTime: a.StartupTime,
-				Entries:     entries,
-			})
+			a.httpMetricsServer.SetStatistics(ingStatistics, egStatistics)
 		}
 	}
 }
 
-func (a *Agent) classifySnapshot(data payload.Flow) {
+func (a *Agent) classificationOptions(
+	ingStatistics, egStatistics metrics.StatisticMap,
+	statisticsMu *sync.RWMutex,
+) classifier.ClassifyOptions {
 	podIndex := make(map[metrics.PodKey]classifier.PodInfo)
 	podIpIndex := make(map[uint32]metrics.PodKey)
 	a.mLock.RLock()
@@ -366,10 +368,7 @@ func (a *Agent) classifySnapshot(data payload.Flow) {
 	}
 	a.mLock.RUnlock()
 
-	ingStatistics := make(metrics.StatisticMap)
-	egStatistics := make(metrics.StatisticMap)
-	var statisticsMu sync.RWMutex
-	classifier.ClassifyStatistics(data, classifier.ClassifyOptions{
+	return classifier.ClassifyOptions{
 		PodIndex:      podIndex,
 		PodIpIndex:    podIpIndex,
 		NodeIndex:     map[string]classifier.NodeInfo{a.Node: a.nodeInfo},
@@ -377,9 +376,8 @@ func (a *Agent) classifySnapshot(data payload.Flow) {
 		IngStatistics: ingStatistics,
 		EgStatistics:  egStatistics,
 		Matcher:       a.matcherHolder.Get(),
-		Mutex:         &statisticsMu,
-	})
-	a.httpMetricsServer.SetStatistics(ingStatistics, egStatistics)
+		Mutex:         statisticsMu,
+	}
 }
 
 func (a *Agent) podForFlow(key bpf.NetLedgerConnStatsKey) *kubernetes.PodMeta {
