@@ -1,14 +1,11 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"sync"
@@ -18,6 +15,9 @@ import (
 	"github.com/acll19/netledger/internal/agent/bpf"
 	"github.com/acll19/netledger/internal/agent/cgroup"
 	"github.com/acll19/netledger/internal/agent/kubernetes"
+	"github.com/acll19/netledger/internal/classifier"
+	"github.com/acll19/netledger/internal/classifier/metrics"
+	httpmetricsserver "github.com/acll19/netledger/internal/classifier/server"
 	"github.com/acll19/netledger/internal/network"
 	"github.com/acll19/netledger/internal/payload"
 	"github.com/cilium/ebpf"
@@ -33,43 +33,37 @@ type podEvent struct {
 
 type Agent struct {
 	Node              string
-	Server            string
 	StartupTime       int64
 	Interval          time.Duration
+	configPath        string
 	cgroupToPodCache  map[uint64]*kubernetes.PodMeta
 	podToCgroupsCache map[string][]uint64 // map of pod UID to slice of cgroup IDs for handling pod deletions
 	podIPToPodCache   map[string]map[string]*kubernetes.PodMeta
 	podToPodIPsCache  map[string]map[string]struct{}
 	podEventsCh       chan podEvent
-	httpClient        *http.Client
 	mLock             *sync.RWMutex
+	nodeInfo          classifier.NodeInfo
+	matcherHolder     *classifier.MatcherHolder
+	httpMetricsServer *httpmetricsserver.HTTPMetricsServer
 
 	objs *bpf.NetLedgerObjects
 }
 
 func NewAgent(c Config, startupTime int64) *Agent {
-	var httpClient = &http.Client{
-		Timeout: c.HttpClient.Timeout,
-		Transport: &http.Transport{
-			DialContext: (&net.Dialer{
-				KeepAliveConfig: net.KeepAliveConfig{
-					Enable: true,
-				},
-			}).DialContext,
-		},
+	if c.ClassifierConfigPath == "" {
+		c.ClassifierConfigPath = "/etc/netledger/config.yaml"
 	}
 
 	return &Agent{
 		Node:              c.Node,
-		Server:            c.ClassifierEndpoint,
 		StartupTime:       startupTime,
 		Interval:          c.StatsPollInterval,
+		configPath:        c.ClassifierConfigPath,
 		cgroupToPodCache:  make(map[uint64]*kubernetes.PodMeta),
 		podToCgroupsCache: make(map[string][]uint64),
 		podIPToPodCache:   make(map[string]map[string]*kubernetes.PodMeta),
 		podToPodIPsCache:  make(map[string]map[string]struct{}),
 		podEventsCh:       make(chan podEvent, c.MaxPodEventsAtOnce),
-		httpClient:        httpClient,
 		mLock:             &sync.RWMutex{},
 	}
 }
@@ -156,16 +150,47 @@ func preparePinnedMaps(spec *ebpf.CollectionSpec) error {
 }
 
 func (a *Agent) Start() error {
+	snapshot, err := classifier.LoadConfigSnapshot(a.configPath)
+	if err != nil {
+		return fmt.Errorf("load classifier config: %w", err)
+	}
+	matcherHolder := classifier.NewMatcherHolder(snapshot)
+	httpMetricsServer, err := httpmetricsserver.NewHTTPMetricsServer(matcherHolder)
+	if err != nil {
+		return fmt.Errorf("initialize metrics server: %w", err)
+	}
+	nodeInfo, err := kubernetes.GetNodeInfo(a.Node)
+	if err != nil {
+		return fmt.Errorf("load node topology: %w", err)
+	}
+	a.nodeInfo = classifier.NodeInfo{
+		Region: nodeInfo.Region,
+		Zone:   nodeInfo.Zone,
+	}
+	a.matcherHolder = matcherHolder
+	a.httpMetricsServer = httpMetricsServer
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	watcherStopCh := make(chan struct{})
 	go kubernetes.WatchPods(watcherStopCh, a.Node, a.onPodAdd, a.onPodDelete, a.onPodUpdate)
 	go a.processPodEvents(ctx)
+	go func() {
+		if err := matcherHolder.Watch(ctx, a.configPath, 20*time.Second); err != nil {
+			slog.Error("Error starting config watcher", "error", err)
+		}
+	}()
+
+	httpServerErrors := make(chan error, 1)
+	go func() {
+		httpServerErrors <- httpMetricsServer.Start(ctx)
+	}()
 
 	// Channel to listen to interrupt signals
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
 
 	ticker := time.NewTicker(a.Interval)
 	defer ticker.Stop()
@@ -179,19 +204,39 @@ func (a *Agent) Start() error {
 		case <-stop:
 			slog.Info("Shutting down...")
 			close(watcherStopCh)
+			cancel()
+			if err := <-httpServerErrors; err != nil {
+				return fmt.Errorf("metrics HTTP server: %w", err)
+			}
+			return nil
+		case err := <-httpServerErrors:
+			close(watcherStopCh)
+			if err != nil {
+				return fmt.Errorf("metrics HTTP server: %w", err)
+			}
 			return nil
 		case <-ctx.Done():
 			slog.Info("Shutting down...")
+			close(watcherStopCh)
+			if err := <-httpServerErrors; err != nil {
+				return fmt.Errorf("metrics HTTP server: %w", err)
+			}
 			return nil
 		case <-ticker.C:
+			entries := make([]payload.FlowEntry, 0, batch)
 			opts := &ebpf.BatchOptions{}
 			cursor := new(ebpf.MapBatchCursor)
+			snapshotComplete := true
 
 			maxIterations := a.objs.ConnStats.MaxEntries() / batch
 			for i := 0; i < int(maxIterations); i++ {
 				n, err := a.objs.ConnStats.BatchLookup(cursor, sKeys, stats, opts)
 				if n <= 0 {
 					slog.Debug("no data, skipping")
+					if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+						slog.Error("batch lookup failed", "error", err)
+						snapshotComplete = false
+					}
 					break
 				}
 
@@ -199,7 +244,6 @@ func (a *Agent) Start() error {
 
 				slog.Debug("debug printing", "keys", n)
 
-				entries := make([]payload.FlowEntry, 0, n)
 				for sIdx := range batchStats {
 					key := sKeys[sIdx]
 					if batchStats[sIdx].Bytes == 0 {
@@ -276,55 +320,66 @@ func (a *Agent) Start() error {
 					entries = append(entries, entry)
 				}
 
-				if len(entries) > 0 {
-					slog.Debug(fmt.Sprintf("Sending %d entries to classifier", len(entries)))
-					serverCtx := context.WithoutCancel(context.Background())
-					if err := a.sendDataToServer(serverCtx, entries, a.StartupTime); err != nil {
-						slog.Error(err.Error())
-					}
-				}
-
 				// BatchLookup can return both a positive count and ErrKeyNotExist when the final batch is partial.
 				if errors.Is(err, ebpf.ErrKeyNotExist) {
 					break
 				} // reached the end
 				if err != nil {
-					slog.Error(err.Error())
+					slog.Error("batch lookup failed", "error", err)
+					snapshotComplete = false
 					break
 				}
 			}
+
+			if !snapshotComplete {
+				continue
+			}
+			a.classifySnapshot(payload.Flow{
+				AgentNode:   a.Node,
+				StartupTime: a.StartupTime,
+				Entries:     entries,
+			})
 		}
 	}
 }
 
-func (a *Agent) sendDataToServer(ctx context.Context, flowEntries []payload.FlowEntry, startupTime int64) error {
-	content := payload.Encode(payload.Flow{
-		AgentNode:   a.Node,
-		StartupTime: startupTime,
-		Entries:     flowEntries,
+func (a *Agent) classifySnapshot(data payload.Flow) {
+	podIndex := make(map[metrics.PodKey]classifier.PodInfo)
+	podIpIndex := make(map[uint32]metrics.PodKey)
+	a.mLock.RLock()
+	for _, pod := range a.cgroupToPodCache {
+		podIndex[metrics.PodKey{Name: pod.Name, Namespace: pod.Namespace}] = classifier.PodInfo{Node: a.Node}
+	}
+	for rawIP, pods := range a.podIPToPodCache {
+		if len(pods) != 1 {
+			continue
+		}
+		ip := net.ParseIP(rawIP)
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		for _, pod := range pods {
+			key := metrics.PodKey{Name: pod.Name, Namespace: pod.Namespace}
+			podIndex[key] = classifier.PodInfo{Node: a.Node}
+			podIpIndex[network.IpToUint32(ip)] = key
+		}
+	}
+	a.mLock.RUnlock()
+
+	ingStatistics := make(metrics.StatisticMap)
+	egStatistics := make(metrics.StatisticMap)
+	var statisticsMu sync.RWMutex
+	classifier.ClassifyStatistics(data, classifier.ClassifyOptions{
+		PodIndex:      podIndex,
+		PodIpIndex:    podIpIndex,
+		NodeIndex:     map[string]classifier.NodeInfo{a.Node: a.nodeInfo},
+		NodeIpIndex:   map[uint32]string{},
+		IngStatistics: ingStatistics,
+		EgStatistics:  egStatistics,
+		Matcher:       a.matcherHolder.Get(),
+		Mutex:         &statisticsMu,
 	})
-	req, err := http.NewRequest("POST", a.Server, bytes.NewReader(content))
-	if err != nil {
-		return fmt.Errorf("new request: %w", err)
-	}
-
-	req = req.WithContext(ctx)
-	res, err := a.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("do request: %w", err)
-	}
-	defer res.Body.Close()
-
-	respContent, err := io.ReadAll(res.Body)
-	if err != nil {
-		return fmt.Errorf("read response: %w", err)
-	}
-
-	if res.StatusCode != 200 {
-		return fmt.Errorf("write not successful: %s", string(respContent))
-	}
-
-	return nil
+	a.httpMetricsServer.SetStatistics(ingStatistics, egStatistics)
 }
 
 func (a *Agent) podForFlow(key bpf.NetLedgerConnStatsKey) *kubernetes.PodMeta {

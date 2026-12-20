@@ -44,7 +44,18 @@ type ClassifyOptions struct {
 }
 
 func Classify(data payload.Flow, opts ClassifyOptions) []FlowLog {
-	flowLogs := make([]FlowLog, 0, len(data.Entries))
+	return classify(data, opts, true)
+}
+
+func ClassifyStatistics(data payload.Flow, opts ClassifyOptions) {
+	classify(data, opts, false)
+}
+
+func classify(data payload.Flow, opts ClassifyOptions, includeFlowLogs bool) []FlowLog {
+	var flowLogs []FlowLog
+	if includeFlowLogs {
+		flowLogs = make([]FlowLog, 0, len(data.Entries))
+	}
 	for _, entry := range data.Entries {
 		var srcPod, dstPod metrics.PodKey
 		srcIp := entry.SrcIP
@@ -113,16 +124,18 @@ func Classify(data payload.Flow, opts ClassifyOptions) []FlowLog {
 			opts.Mutex.Unlock()
 		}
 
-		flowLogs = append(flowLogs, FlowLog{
-			Src:       fmt.Sprintf("%s/%s", srcPod.Namespace, srcPod.Name),
-			SrcIP:     srcParsed,
-			SrcPort:   int(entry.SrcPort),
-			Dst:       fmt.Sprintf("%s/%s", dstPod.Namespace, dstPod.Name),
-			DstIP:     dstParsed,
-			DstPort:   int(entry.DstPort),
-			Direction: int(entry.Direction),
-			Bytes:     entry.TxBytes + entry.RxBytes,
-		})
+		if includeFlowLogs {
+			flowLogs = append(flowLogs, FlowLog{
+				Src:       fmt.Sprintf("%s/%s", srcPod.Namespace, srcPod.Name),
+				SrcIP:     srcParsed,
+				SrcPort:   int(entry.SrcPort),
+				Dst:       fmt.Sprintf("%s/%s", dstPod.Namespace, dstPod.Name),
+				DstIP:     dstParsed,
+				DstPort:   int(entry.DstPort),
+				Direction: int(entry.Direction),
+				Bytes:     entry.TxBytes + entry.RxBytes,
+			})
+		}
 	}
 	return flowLogs
 }

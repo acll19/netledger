@@ -7,10 +7,68 @@ import (
 
 	"github.com/acll19/netledger/internal/agent/bpf"
 	"github.com/acll19/netledger/internal/agent/kubernetes"
+	"github.com/acll19/netledger/internal/classifier"
+	httpmetricsserver "github.com/acll19/netledger/internal/classifier/server"
 	"github.com/acll19/netledger/internal/network"
+	"github.com/acll19/netledger/internal/payload"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 )
+
+func TestClassifySnapshotUsesAgentLocalMetadataAndReplacesMetrics(t *testing.T) {
+	matcher, err := classifier.NewMatcher(classifier.Destinations{
+		Internet: []string{"8.8.8.0/24"},
+	})
+	require.NoError(t, err)
+
+	a := NewAgent(Config{Node: "node-1"}, 0)
+	a.matcherHolder = classifier.NewMatcherHolder(classifier.ConfigSnapshot{
+		Matcher: matcher,
+		SHA256:  "test",
+	})
+	a.nodeInfo = classifier.NodeInfo{Region: "region-1", Zone: "zone-1"}
+	a.httpMetricsServer, err = httpmetricsserver.NewHTTPMetricsServer(a.matcherHolder)
+	require.NoError(t, err)
+	a.cgroupToPodCache[42] = &kubernetes.PodMeta{
+		Name:      "pod-1",
+		Namespace: "default",
+	}
+
+	entry := payload.FlowEntry{
+		Direction:       network.Egress,
+		SrcIP:           "10.0.0.1",
+		DstIP:           "8.8.8.8",
+		TxBytes:         100,
+		SrcPodName:      "pod-1",
+		SrcPodNamespace: "default",
+	}
+	a.classifySnapshot(payload.Flow{Entries: []payload.FlowEntry{entry}})
+
+	entry.TxBytes = 150
+	a.classifySnapshot(payload.Flow{Entries: []payload.FlowEntry{entry}})
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(a.httpMetricsServer)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "netledger_pod_network_egress_bytes_total" {
+			continue
+		}
+		require.Len(t, family.GetMetric(), 1)
+		metric := family.GetMetric()[0]
+		labels := make(map[string]string, len(metric.GetLabel()))
+		for _, label := range metric.GetLabel() {
+			labels[label.GetName()] = label.GetValue()
+		}
+		require.Equal(t, "default", labels["namespace"])
+		require.Equal(t, "pod-1", labels["pod_name"])
+		require.Equal(t, 150.0, metric.GetCounter().GetValue())
+		return
+	}
+	t.Fatal("egress metric was not exposed")
+}
 
 func TestPodForFlowUsesEndpointIPWhenCgroupDoesNotMatch(t *testing.T) {
 	classifierPod := &kubernetes.PodMeta{

@@ -11,7 +11,6 @@ import (
 )
 
 var (
-	server       string
 	node         string
 	logLevel     string
 	pollInterval string
@@ -32,13 +31,6 @@ func main() {
 
 	config := loadConfig()
 	config.StatsPollInterval = pi
-	if server != "" {
-		config.ClassifierEndpoint = server
-	}
-	if config.ClassifierEndpoint == "" {
-		slog.Error("no classifier endpoint provided")
-		os.Exit(2) // user input error
-	}
 	if node != "" {
 		config.Node = node
 	}
@@ -46,17 +38,13 @@ func main() {
 		slog.Error("no node name provided")
 		os.Exit(2)
 	}
-	if config.HttpClient.Timeout == 0*time.Second {
-		config.HttpClient.Timeout = 5 * time.Second
-	}
 	if config.MaxPodEventsAtOnce == 0 {
 		config.MaxPodEventsAtOnce = 100
 	}
 	slog.Info("configuration values",
 		"StatsPollInterval", config.StatsPollInterval,
-		"ClassifierEndpoint", config.ClassifierEndpoint,
+		"ClassifierConfigPath", config.ClassifierConfigPath,
 		"Node", config.Node,
-		"HttpClient.Timeout", config.HttpClient.Timeout,
 		"MaxPodEventsAtOnce", config.MaxPodEventsAtOnce,
 	)
 
@@ -85,7 +73,6 @@ func main() {
 }
 
 func init() {
-	flag.StringVar(&server, "server", "", "The classifier path to send flows to")
 	flag.StringVar(&node, "node", "", "Agent node name")
 	flag.StringVar(&logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
 	flag.StringVar(&pollInterval, "poll-interval", "5s", "How frequently the connection stats will be polled from the kernel. Defaults to 5s. Values must be in Go's time.Duration format.")

@@ -1,16 +1,16 @@
-# This is an optional component that can be deployed if the Prometheus Operator is used
+# This optional PodMonitor requires the Prometheus Operator.
 apiVersion: monitoring.coreos.com/v1
-kind: ServiceMonitor
+kind: PodMonitor
 metadata:
   labels:
-    app.kubernetes.io/component: classifier
+    app.kubernetes.io/component: agent
     app.kubernetes.io/name: netledger
     app.kubernetes.io/version: main
     release: prometheus-stack
-  name: netledger-classifier
+  name: netledger-agent
   namespace: netledger
 spec:
-  endpoints:
+  podMetricsEndpoints:
   - honorLabels: true
     interval: 15s
     port: http
@@ -18,5 +18,6 @@ spec:
     scrapeTimeout: 10s
   selector:
     matchLabels:
+      app.kubernetes.io/component: agent
       app.kubernetes.io/name: netledger
 

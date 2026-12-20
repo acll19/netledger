@@ -157,9 +157,7 @@ jobs:
         id: versions
         run: |
           echo "AGENT_VERSION=$(cat versions.json | jq -r '.agent')" >> $GITHUB_ENV
-          echo "CLASSIFIER_VERSION=$(cat versions.json | jq -r '.classifier')" >> $GITHUB_ENV
           echo "REPO=ghcr.io/acll19/netledger" >> $GITHUB_ENV
       - name: Build & push images
         run: |
           docker buildx build --platform linux/amd64,linux/arm64 -t ${{ env.REPO }}/netledger-agent:${{ env.AGENT_VERSION }} -f Dockerfile.agent --push .
-          docker buildx build --platform linux/amd64,linux/arm64 -t ${{ env.REPO }}/netledger-classifier:${{ env.CLASSIFIER_VERSION }} -f Dockerfile.classifier --push .

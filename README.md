@@ -4,16 +4,15 @@ NetLedger is a network telemetry system that leverages eBPF (extended Berkeley P
 
 ## Overview
 
-NetLedger consists of two main components:
+NetLedger runs an agent on each Kubernetes node:
 
-- **Agent**: Deployed on each Kubernetes node, the agent uses eBPF programs to capture network flow information at the kernel level, including connection tuples and directional byte counters. It supports both egress and ingress traffic monitoring.
-- **Classifier**: Aggregates flow data from agents and performs traffic classification with awareness of Kubernetes metadata (pods, namespaces).
+- **Agent**: Uses eBPF to capture connection tuples and directional byte counters, classifies the node's flows locally, and exposes Prometheus metrics.
 
 ## Features
 
 - **eBPF-based Monitoring**: Captures network flows with minimal overhead using kernel-level eBPF programs
 - **Kubernetes Integration**: Native awareness of Kubernetes workloads
-- **Flow Classification**: Classifies TCP and UDP traffic across pod boundaries
+- **Flow Classification**: Classifies TCP and UDP traffic locally using the configured destination rules
 - **Byte Accounting**: Tracking of ingress and egress bytes per connection
 
 ## Requirements
@@ -27,12 +26,11 @@ NetLedger consists of two main components:
 
 - Only IPv4 traffic is currently supported.
 - Only TCP and UDP traffic is currently supported.
-- The pinned flow-statistics map keeps cumulative counters and uses LRU eviction. Userspace polls without deleting entries, and the classifier derives deltas so retries do not double count. If the map fills, counters not yet observed by userspace can still be evicted.
+- The pinned flow-statistics map keeps cumulative counters and uses LRU eviction. Each agent classifies the current map snapshot; an LRU eviction can make an exported counter decrease, which Prometheus treats as a counter reset. Counters not yet observed by userspace can also be lost if their map entries are evicted.
 
 ## Deploy
 
-Netledger is designed to be deployed on Kubernetes. You can apply the sample manifests in the [deploy](./deploy/) directory. This will create a Deployment named **netledger-classifier** and a DaemonSet named **netledger-agent**. The agent creates a privileged pods.
-Feel free to modify the `netledger-classifier-config` ConfigMap according to your needs.
+NetLedger is designed to be deployed on Kubernetes. Apply the sample manifests in the [deploy](./deploy/) directory to create the **netledger-agent** DaemonSet. The agent runs privileged and requires permission to watch pods and read its node's topology labels. If you use the Prometheus Operator, apply [netledger-podmonitor.yaml](./deploy/netledger-podmonitor.yaml) to scrape every agent pod directly. Modify the `netledger-classifier-config` ConfigMap to change classification rules.
 
 ## Metrics
 
@@ -43,6 +41,7 @@ Feel free to modify the `netledger-classifier-config` ConfigMap according to you
 
 With the exception of `namespace` and `pod_name`, all labels are boolean.
 `nat_gateway` is always false.
+Each agent exposes metrics for pods running on its node at `/metrics` on port `8080`.
 
 
 ## Building
@@ -51,7 +50,6 @@ The project uses eBPF programs compiled with libbpf. Build artifacts are generat
 
 ```bash
 make [-f Makefile.local] build-agent
-make [-f Makefile.local] build-classifier
 ```
 
 ## Acknowledgments / Origin

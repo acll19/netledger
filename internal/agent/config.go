@@ -7,18 +7,11 @@ import (
 	"github.com/stretchr/testify/assert/yaml"
 )
 
-// Configures the http.Client that will send stats to classifier
-type HttpClient struct {
-	Timeout   time.Duration `yaml:"timeout"`
-	KeepAlive bool          `yaml:"keepAlive"`
-}
-
 type Config struct {
-	ClassifierEndpoint string        `yaml:"classifierEndpoint"`
-	Node               string        `yaml:"node"`
-	StatsPollInterval  time.Duration `yaml:"statsPollInternval"`
-	HttpClient         HttpClient    `yaml:"httpClient"`
-	MaxPodEventsAtOnce int           `yaml:"maxPodEventsAtOnce"`
+	ClassifierConfigPath string        `yaml:"classifierConfigPath"`
+	Node                 string        `yaml:"node"`
+	StatsPollInterval    time.Duration `yaml:"statsPollInternval"`
+	MaxPodEventsAtOnce   int           `yaml:"maxPodEventsAtOnce"`
 }
 
 func LoadConfig(path string) (Config, error) {
